@@ -40,7 +40,15 @@ func (i Image) Unpack(ctx context.Context, dir string) error {
 	defer release()
 
 	for n, layer := range i.Layers {
-		if err := i.unpackLayer(ctx, layer, diffIDs[n], dir); err != nil {
+		err := i.unpackLayer(ctx, layer, diffIDs[n], dir)
+		if errors.Is(err, ErrLayerMissing) {
+			// 나머지 레이어도 손상되었는지 함께 확인해, 한 번만 다시 받으면 모두 복구되게 한다.
+			// 여기서 실패해도 원래 에러를 알리는 것이 먼저이고, 남은 손상은 다음 실행에서 드러난다.
+			for _, rest := range i.Layers[n+1:] {
+				_, _ = i.store.DiscardDamaged(rest)
+			}
+		}
+		if err != nil {
 			return fmt.Errorf("unpack layer %d/%d of %s: %w", n+1, len(i.Layers), i.Name, err)
 		}
 	}

@@ -167,3 +167,26 @@ func TestManager_Get(t *testing.T) {
 		t.Errorf("an invalid name is not the same as a missing image: %v", err)
 	}
 }
+
+// 여러 레이어가 손상되었어도 한 번만 다시 받으면 모두 복구되어야 한다
+func TestImage_OnePullRepairsAllDamagedLayers(t *testing.T) {
+	e := newPullEnv(t)
+	e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), tarLayer(t, "a", "1"), tarLayer(t, "b", "2"), tarLayer(t, "c", "3"))
+	img := e.pull(t, "app", "linux/amd64").Image
+	for _, l := range img.Layers[:2] {
+		path, _ := e.store.blobPath(l.Digest)
+		if err := os.WriteFile(path, make([]byte, l.Size), 0644); err != nil {
+			t.Fatalf("damage: %v", err)
+		}
+	}
+
+	if err := img.Unpack(context.Background(), t.TempDir()); err == nil {
+		t.Fatal("expected an error")
+	}
+	if err := e.pull(t, "app", "linux/amd64").Image.Unpack(context.Background(), t.TempDir()); err != nil {
+		t.Fatalf("one pull should repair every damaged layer: %v", err)
+	}
+	if n := e.srv.Downloads(img.Layers[2].Digest); n != 1 {
+		t.Errorf("the intact layer was downloaded %d times, want 1", n)
+	}
+}
