@@ -1,17 +1,17 @@
 # Gocker Phase 2 아키텍처
 
 - 기준: `phase2_clean` 브랜치, 커밋 `e8bf747` (2026-11-17)
-- 이후 변경: 이미지 관련 구조는 `phase2_image` 브랜치 기준이다 (2026-12-22)
+- 이후 변경: 이미지 관련 구조는 `phase2_image`, shim은 `phase2_daemon` 브랜치 기준이다 (2026-12-22)
 - 범위: 이미지를 직접 받아 OCI 번들을 만들고 runc CLI로 컨테이너를 제어하는 Phase 2 구조
 - 관련 문서: [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md), [테스트 보고서](phase2-image-test-report.md)
 
 ## 1. 한눈에 보기
 
-Gocker는 **데몬이 없는 CLI**다. 명령 한 번이 프로세스 한 번이고, 명령이 끝나면 gocker 프로세스도 사라진다. 그래서 다음 세 가지가 구조 전체를 결정한다.
+Gocker는 **상주 데몬이 없는 CLI**다. 명령 한 번이 프로세스 한 번이고, 명령이 끝나면 gocker 프로세스도 사라진다. 그래서 다음 세 가지가 구조 전체를 결정한다.
 
 - 컨테이너에 대한 모든 사실은 디스크(`/var/lib/gocker`)와 runc가 가지고 있다. gocker는 메모리에 아무것도 유지하지 않는다.
 - 서로 다른 gocker 프로세스가 같은 컨테이너를 동시에 건드릴 수 있으므로, 파일 잠금으로 직렬화한다.
-- 컨테이너보다 gocker가 먼저 끝나는 경우(`run -d`)에는 그 뒤의 일(종료 코드 수거, 자동 삭제)을 해 줄 주체가 없다.
+- 컨테이너보다 gocker가 먼저 끝나는 경우(`create`, `run -d`)에는 그 뒤의 일을 맡을 프로세스를 컨테이너마다 하나씩 남긴다. 이것이 shim이고, 컨테이너가 끝나면 종료 코드를 기록하고 함께 끝난다.
 
 ## 2. 구성 요소
 
@@ -27,12 +27,14 @@ flowchart TD
     rt --> oci["pkg/oci<br/>config.json 생성"]
     rt --> runc["pkg/runc<br/>runc CLI 래퍼, 콘솔 소켓"]
     rt --> reaper["pkg/reaper<br/>subreaper + wait4"]
+    rt --> shim["pkg/shim<br/>shim 프로세스 띄우기, 생존 확인"]
     rt --> util["pkg/util<br/>ID 생성과 검증, tar 해제"]
     bundle --> util
     store --> util
     img --> util
     reg --> regsrv(["공개 레지스트리"])
     runc --> runcbin(["runc 바이너리"])
+    shim -. "gocker shim &lt;id&gt;로 다시 실행" .-> main
     ctd --> ctdd(["containerd 데몬"])
 ```
 
@@ -48,6 +50,7 @@ flowchart TD
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
+| `pkg/shim` | gocker를 shim 프로세스로 다시 실행하고 결과를 받는다. shim이 살아 있는지 파일 잠금으로 확인한다 | shim이 컨테이너에 대해 하는 일 (`pkg/runtime`의 `Shim`) |
 | `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지나 로컬 아카이브를 rootfs로 푼다 | HTTP 통신, tar 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
 | `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
@@ -60,17 +63,18 @@ flowchart TD
 | [runtime.go](../pkg/runtime/runtime.go) | 인터페이스, `Create`, `start`, `remove`, `get`, `observe`, `List` |
 | [run.go](../pkg/runtime/run.go) | `Run`, 터미널 실행, 종료 대기, 취소 시 종료 절차, 종료 코드 기록 |
 | [stop.go](../pkg/runtime/stop.go) | `stop`과 종료 확인 보조 함수 |
+| [shim.go](../pkg/runtime/shim.go) | shim 프로세스의 본체(`Shim`), `stop`과 `rm`이 shim을 기다리는 규칙 |
 | [resolve.go](../pkg/runtime/resolve.go) | 공개 메서드(`Start`, `Stop`, `Delete`, `Get`)와 컨테이너 참조 해석 |
 | [rollback.go](../pkg/runtime/rollback.go) | 역순 롤백 추적기 |
 | [state.go](../pkg/runtime/state.go) | `store`의 메타데이터와 상태 타입을 별칭으로 노출 |
 
 ## 3. 의존 규칙
 
-- **CLI는 `runtime`만 안다.** `store`의 타입은 `runtime`이 별칭으로 내보내므로 CLI가 `store`를 직접 import하지 않는다.
-- **`runtime`은 하위 패키지를 인터페이스로 주입받는다.** `NewContainerRuntime(bundle, oci, runc, store, reaper)`에 `nil`을 넘기면 기본 구현을 쓴다. 단위 테스트는 여기에 가짜 runc와 가짜 reaper를 넣는다.
-- **하위 패키지끼리는 서로를 모른다.** `store`, `bundle`, `oci`, `runc`, `reaper`는 `util` 외에 서로를 import하지 않는다. 이들을 엮는 것은 `runtime`뿐이다.
+- **CLI는 컨테이너에 대해 `runtime`만 안다.** `store`의 타입은 `runtime`이 별칭으로 내보내므로 CLI가 `store`를 직접 import하지 않는다. `pkg/shim`은 숨은 명령 `gocker shim`을 처리하는 데만 쓴다.
+- **`runtime`은 하위 패키지를 인터페이스로 주입받는다.** `NewContainerRuntime(bundle, oci, runc, store, reaper, shim)`에 `nil`을 넘기면 기본 구현을 쓴다. 단위 테스트는 여기에 가짜 runc와 가짜 reaper를 넣고, shim은 별도 프로세스 대신 같은 프로세스 안에서 실행한다.
+- **하위 패키지끼리는 서로를 모른다.** `store`, `bundle`, `oci`, `runc`, `reaper`, `shim`은 `util` 외에 서로를 import하지 않는다. 이들을 엮는 것은 `runtime`뿐이다.
 - **이미지 쪽은 런타임과 독립적이다.** `pkg/image`와 `pkg/registry`는 `runtime`과 그 하위 패키지를 모르고, `runtime`도 이들을 모른다. 둘을 잇는 것은 CLI다. CLI가 이미지를 찾아 `RootFSSource`로 런타임에 넘기고, 런타임은 그것이 이미지인지 아카이브인지 모른다.
-- **외부 프로세스 호출은 두 곳에만 있다.** runc 바이너리는 `pkg/runc`, containerd 데몬은 `pkg/containerd`를 통해서만 접근한다.
+- **다른 프로세스와 만나는 곳은 셋뿐이다.** runc 바이너리는 `pkg/runc`, containerd 데몬은 `pkg/containerd`, gocker 자신을 다시 실행하는 것은 `pkg/shim`을 통해서만 한다.
 - **네트워크 통신은 `pkg/registry`에만 있다.**
 
 ## 4. 명령과 백엔드
@@ -104,7 +108,9 @@ containerd 클라이언트는 `version`, `exec`를 호출할 때만 연결한다
     ├── rootfs/                아카이브를 푼 루트 파일 시스템
     ├── container.pid          runc create가 기록한 init 프로세스의 호스트 PID
     ├── container.log          출력 대상을 지정하지 않았을 때의 stdout/stderr
-    └── runc.log               runc 자체의 진단 로그
+    ├── runc.log               runc 자체의 진단 로그
+    ├── shim.log               shim의 에러 로그 (문제가 없으면 비어 있다)
+    └── shim.lock              shim이 살아 있는 동안 쥐고 있는 잠금
 
 /run/runc/<id>/                ← runc 소유 (tmpfs, 재부팅하면 비워진다)
 $TMPDIR/gocker-console-<pid>.sock   ← -t일 때 runc create 동안만 존재
@@ -148,8 +154,35 @@ sequenceDiagram
 |---|---|
 | `run --rm` | 반환 직전에 컨테이너를 강제 삭제한다 (runc → 번들 → 레코드) |
 | `run -t` | 콘솔 소켓으로 PTY master를 받아 컨테이너가 끝날 때까지 쥐고 있는다. 입력과 출력을 복사하는 고루틴이 master와 터미널을 잇는다 |
-| `run -d` | `Adopt`와 `Wait`를 하지 않는다. 시작 후 ID를 출력하고 바로 반환한다. 종료 코드는 얻지 못한다 |
-| `create` + `start` | 위 흐름의 앞부분과 뒷부분을 서로 다른 gocker 프로세스가 나눠서 한다 |
+| `run -d` | `Adopt`, `runc create`, `Wait`를 shim이 한다. gocker는 시작 후 ID를 출력하고 바로 반환한다 (아래 그림) |
+| `create` + `start` | `run -d`의 앞부분과 `runc start`를 서로 다른 gocker 프로세스가 나눠서 한다 |
+
+### 백그라운드 `run -d`
+
+`gocker run -d alpine sh -c 'exit 7'`을 실행했을 때의 순서다. shim은 gocker와 같은 실행 파일이고, 런타임의 같은 코드를 다른 프로세스에서 실행한다.
+
+```mermaid
+sequenceDiagram
+    participant G as gocker run -d
+    participant H as gocker shim
+    participant S as store
+    participant X as runc
+
+    G->>S: Lock(id), 레코드 저장 (CREATED)
+    G->>G: 번들 생성, rootfs 해제, config.json 저장
+    G->>H: 새 세션에서 실행, 결과를 기다림
+    H->>H: shim.lock 잡기, Adopt()
+    H->>X: runc create
+    Note over H,X: runc create가 끝나면 init 프로세스는<br/>shim에 입양된다
+    H-->>G: 준비 완료 (또는 실패한 이유)
+    G->>S: Unlock(id)
+    G->>X: runc start
+    G->>S: 레코드 저장 (RUNNING, pid)
+    Note over G: ID를 출력하고 끝난다
+    H->>H: Wait(pid) → 종료 코드 7
+    H->>S: 레코드 저장 (STOPPED, exitCode 7)
+    Note over H: 끝나면서 shim.lock이 풀린다
+```
 
 ## 7. 표준 입출력 연결
 

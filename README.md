@@ -2,7 +2,7 @@
 
 Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 이미지를 직접 내려받아 OCI 번들(`config.json` + `rootfs`)을 만들고, runc를 제어해 컨테이너를 실행한다.
 
-- 상주 프로세스(데몬, shim)가 없다. 명령 한 번이 프로세스 한 번이다.
+- 상주 데몬이 없다. 명령 한 번이 프로세스 한 번이다. 백그라운드 컨테이너에만 shim이라는 작은 프로세스가 하나씩 붙어, 컨테이너가 끝날 때까지 남아 있다가 종료 코드를 기록한다.
 - 컨테이너 라이프사이클 명령(`create`, `start`, `run`, `stop`, `ps`, `rm`)은 containerd 없이 동작한다.
 - 이미지 명령(`pull`, `images`, `rmi`)은 레지스트리와 직접 통신하고 자체 저장소를 쓴다. 역시 containerd가 필요 없다.
 - `exec`와 `version`은 Phase 1에서 만든 containerd 기반 구현을 쓴다.
@@ -82,6 +82,12 @@ curl -fsSL -o assets/alpine-minirootfs.tar.gz https://dl-cdn.alpinelinux.org/alp
 go build -o gocker .
 ```
 
+다른 곳에 설치한 gocker를 새 버전으로 바꿀 때는 `install`이나 `mv`를 쓴다. 백그라운드 컨테이너가 실행 중이면 shim이 그 파일을 실행하고 있어서, `cp`로 덮어쓰면 `Text file busy`로 실패한다. 이미 실행 중인 shim은 예전 버전으로 끝까지 동작한다.
+
+```bash
+sudo install -m 755 gocker /usr/local/bin/gocker
+```
+
 ## 빠른 시작
 
 ```bash
@@ -149,7 +155,7 @@ sudo ./gocker rm my-box
 | 경로 | 내용 |
 |---|---|
 | `/var/lib/gocker/state/` | 컨테이너 레코드(`<id>.json`)와 잠금 파일 |
-| `/var/lib/gocker/containers/<id>/` | OCI 번들 (`config.json`, `rootfs/`, `container.log`, `runc.log`) |
+| `/var/lib/gocker/containers/<id>/` | OCI 번들(`config.json`, `rootfs/`)과 로그(`container.log`, `runc.log`, `shim.log`) |
 | `/var/lib/gocker/images/` | 내려받은 이미지 (OCI Image Layout) |
 
 ---
@@ -194,7 +200,7 @@ gocker create --rootfs assets/alpine-minirootfs.tar.gz sh
 3. 레코드를 `CREATED` 상태로 저장한다. 이름이 있으면 중복을 검사한다.
 4. 번들 디렉터리를 만들고 이미지의 레이어를 차례로 푼다.
 5. 이미지 설정과 플래그를 합쳐 OCI 런타임 명세(`config.json`)를 만든다.
-6. `runc create`를 실행한다.
+6. 컨테이너를 끝까지 맡을 shim 프로세스를 띄운다. shim이 `runc create`를 실행하고, 컨테이너가 끝나면 종료 코드를 기록한다.
 
 도중에 실패하면 만든 것을 역순으로 되돌린다. 컨테이너의 출력은 번들의 `container.log`에 기록된다.
 
@@ -292,7 +298,7 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 | 포그라운드 (기본) | 연결하지 않음 | 현재 터미널 | 컨테이너의 종료 코드 |
 | `-i` | gocker의 표준 입력 | 현재 터미널 | 컨테이너의 종료 코드 |
 | `-t`, `-it` | 가상 터미널 | 가상 터미널 | 컨테이너의 종료 코드 |
-| `-d` | 연결하지 않음 | `container.log` | 0 (컨테이너의 종료 코드는 알 수 없음) |
+| `-d` | 연결하지 않음 | `container.log` | 0 (컨테이너의 종료 코드는 `ps -a`로 확인) |
 
 ### 종료 코드
 
@@ -303,7 +309,7 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 | N으로 종료 | N |
 | 시그널로 종료 | 128 + 시그널 번호 (SIGKILL이면 137) |
 
-종료 코드는 레코드에도 기록된다. `run -d`는 gocker가 컨테이너보다 먼저 끝나므로 종료 코드를 얻지 못한다.
+종료 코드는 레코드에도 기록되고 `ps -a`의 `EXIT CODE` 열에 나온다. `run -d`와 `create`로 만든 컨테이너는 shim이 기록한다.
 
 ### 실행 중 Ctrl+C
 
@@ -318,7 +324,7 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 ### 동작 방식
 
 1. `-d`와 `--rm`을 함께 주면 아무것도 만들지 않고 거부한다.
-2. 포그라운드면 gocker를 child subreaper로 지정한다. 컨테이너 프로세스의 종료 상태를 직접 수거하기 위해서다.
+2. 포그라운드면 gocker를 child subreaper로 지정한다. 컨테이너 프로세스의 종료 상태를 직접 수거하기 위해서다. `-d`면 shim이 이 일을 맡는다.
 3. `create`와 같은 순서로 컨테이너를 만든다 (레코드 → 번들 → `runc create`).
 4. `runc start`를 실행한다. 실패하면 컨테이너를 삭제한다.
 5. `-d`면 ID를 출력하고 반환한다.
@@ -365,6 +371,7 @@ gocker stop my-box my-other-box
 3. `-t` 시간 동안 종료를 기다린다.
 4. 끝나지 않으면 SIGKILL을 보내고, 실제로 끝났는지 확인한다.
 5. 종료를 확인하면 레코드를 `STOPPED`로 바꾼다.
+6. 컨테이너를 맡은 shim이 종료 코드를 기록하고 끝날 때까지 기다린 뒤 반환한다.
 
 종료를 확인하지 못하면(대기 중 Ctrl+C, runc 조회 실패 등) 에러를 반환하고 레코드를 바꾸지 않는다. 이미 `STOPPED`인 컨테이너에 다시 호출해도 성공한다.
 
@@ -407,9 +414,12 @@ gocker ps -a -q
 ### 출력
 
 ```
-CONTAINER ID  NAME    STATUS   PID    CREATED         COMMAND
-3f9a1c0b7e2d  my-box  RUNNING  12345  10 seconds ago  sleep 300
+CONTAINER ID  NAME    STATUS   PID    EXIT CODE  CREATED         COMMAND
+3f9a1c0b7e2d  my-box  RUNNING  12345  -          10 seconds ago  sleep 300
+c8a19d3f10be  job     STOPPED  -      7          2 minutes ago   sh -c exit 7
 ```
+
+`EXIT CODE`는 끝난 컨테이너의 종료 코드다. 아직 끝나지 않았거나 알 수 없으면 `-`다.
 
 ### 동작 방식
 
@@ -417,7 +427,7 @@ CONTAINER ID  NAME    STATUS   PID    CREATED         COMMAND
 2. 컨테이너마다 `runc state`로 실제 상태를 확인해 반영한다.
 3. `-a`가 없으면 `RUNNING`만 남긴다.
 
-`ps`는 레코드를 고치지 않는다. 백그라운드 컨테이너가 스스로 끝났거나 호스트가 재부팅된 경우에도, 레코드와 관계없이 실제 상태(`STOPPED`)를 보여 준다.
+`ps`는 레코드를 고치지 않는다. 호스트가 재부팅되었거나 shim이 강제로 죽어 레코드가 `RUNNING`으로 남은 경우에도, 레코드와 관계없이 실제 상태(`STOPPED`)를 보여 준다.
 
 ---
 
@@ -662,8 +672,8 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 
 | 항목 | 현재 동작 |
 |---|---|
-| `create -t` 뒤의 `start`, `run -d -t` | 실패한다. 데몬이 없어 가상 터미널을 유지할 프로세스가 없다. `-t`는 포그라운드 `run`에서만 쓸 수 있다 |
-| `run -d`의 종료 코드 | 기록되지 않는다 |
+| `create -t` 뒤의 `start`, `run -d -t` | 실패한다. shim이 아직 가상 터미널을 유지하지 않는다. `-t`는 포그라운드 `run`에서만 쓸 수 있다 |
+| shim이 강제로 죽은 컨테이너 | 계속 실행되고 `stop`, `rm`도 되지만 종료 코드는 기록되지 않는다 |
 | 중지된 컨테이너 | 다시 시작할 수 없다 |
 | 포그라운드 `run` 중 SIGINT | 컨테이너에는 종료 신호(기본 SIGTERM)로 전달된다 |
 | Ctrl+C 뒤 유예 시간(2초) 중에 한 번 더 Ctrl+C | gocker가 즉시 끝나고 컨테이너가 남을 수 있다 |

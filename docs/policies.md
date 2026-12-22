@@ -1,7 +1,7 @@
 # Gocker Phase 2 운영 정책
 
 - 기준: `phase2_clean` 브랜치, 커밋 `e8bf747` (2026-11-17)
-- 이후 변경: 이미지와 rootfs 아카이브에 관한 규칙은 `phase2_image` 브랜치 기준이다 (2026-12-22)
+- 이후 변경: 이미지와 rootfs 아카이브에 관한 규칙은 `phase2_image`, shim에 관한 규칙은 `phase2_daemon` 브랜치 기준이다 (2026-12-22)
 - 관련 문서: [아키텍처](architecture.md), [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md)
 
 코드가 지키는 규칙을 주제별로 모았다. 왜 그렇게 정했는지는 [설계 결정 기록](decisions.md)에 있다.
@@ -15,6 +15,15 @@
 | 첫 번째 SIGINT 또는 SIGTERM | ctx를 취소한다. 진행 중인 명령이 정리하고 반환할 기회를 준다 |
 | 두 번째 SIGINT 또는 SIGTERM | 기본 동작으로 되돌아가 있으므로 gocker가 즉시 종료된다 |
 
+shim은 다르게 동작한다. 컨테이너가 끝날 때까지 남아 있어야 종료 코드를 기록할 수 있기 때문이다.
+
+| 시그널 | shim의 동작 |
+|---|---|
+| 첫 번째 SIGINT 또는 SIGTERM | 컨테이너를 중지하고(1.4, 대기 시간은 10초) 종료 코드를 기록한 뒤 끝난다 |
+| 그 뒤의 SIGINT, SIGTERM과 모든 SIGHUP | 받아서 버린다 |
+
+shim은 새 세션에서 실행되므로 사용자의 Ctrl+C나 터미널이 닫힐 때의 SIGHUP은 애초에 전달되지 않는다. 위의 신호는 시스템 종료나 `kill`로 직접 보낸 경우다.
+
 `run -t`에서 키보드로 누른 Ctrl+C는 여기에 해당하지 않는다. 터미널이 raw 모드라 `0x03` 바이트로 PTY에 전달되고, 컨테이너 안에서 SIGINT가 된다.
 
 ### 1.2 취소되었을 때 명령별 동작
@@ -22,7 +31,7 @@
 | 명령 | 취소 시 동작 | 레코드 |
 |---|---|---|
 | 포그라운드 `run` (컨테이너 실행 중) | 컨테이너를 중지하고 그 종료 코드로 끝난다 (1.4) | `STOPPED`, `exitCode` 기록 |
-| `run`, `create` (생성 도중) | 생성을 중단하고 롤백한다 | 삭제 |
+| `run`, `create` (생성 도중) | 생성을 중단하고 롤백한다. shim을 띄웠으면 SIGTERM으로 중단시키고, `runc create`가 끝난 것을 확인한 뒤 롤백한다 | 삭제 |
 | `stop` (대기 중) | 즉시 에러로 반환한다 | 건드리지 않는다 |
 | `rm` | runc 삭제가 중단되면 에러로 반환한다 | 남긴다 |
 
@@ -38,8 +47,10 @@
 | 3 | 시간 초과 시 SIGKILL 전송 | |
 | 4 | 종료 확인 | 최대 5초 |
 | 5 | 그래도 살아 있으면 에러 | |
+| 6 | 컨테이너를 맡은 shim이 종료 코드를 기록하고 끝나기를 기다린다 | 최대 5초 |
 
 - `STOPPED`는 종료를 확인한 경우에만 기록한다.
+- 6번에서 시간이 지나도 shim이 끝나지 않으면 에러를 반환한다. 컨테이너가 중지된 것은 이미 기록되어 있다. shim이 없거나 이미 죽었으면 기다리지 않는다.
 - 취소, runc 조회 실패, 신호 전송 실패, SIGKILL 뒤에도 살아 있는 경우는 에러를 반환하고 레코드를 건드리지 않는다.
 - 신호를 보내려는 순간 컨테이너가 스스로 끝났다면 신호 전송 실패로 보지 않는다.
 - 신호는 컨테이너의 init 프로세스에만 보낸다.
@@ -69,7 +80,7 @@
 | gocker 자신의 에러 | 1 (stderr에 `gocker: ...` 출력) |
 | 포그라운드 `run`, 컨테이너가 N으로 종료 | N |
 | 포그라운드 `run`, 컨테이너가 시그널로 종료 | 128 + 시그널 번호 |
-| `run -d` | 0 (컨테이너 ID 출력) |
+| `run -d` | 0 (컨테이너 ID 출력). 컨테이너의 종료 코드는 shim이 레코드에 기록한다 |
 
 컨테이너가 1로 끝난 것과 gocker의 에러는 종료 코드만으로는 구분되지 않는다. gocker의 에러는 stderr에 `gocker:`로 시작하는 메시지가 붙는다.
 
@@ -82,6 +93,10 @@
 | 생성 도중 실패 | 만든 것을 역순으로 되돌린다 (runc 컨테이너 → 번들 → 레코드) |
 | 롤백 도중 실패 | 거기서 멈춘다. 레코드가 남고, 에러에 "`gocker rm`으로 지우라"는 안내가 붙는다 |
 | `run`에서 `start` 실패 | 컨테이너를 강제 삭제한다 |
+| shim이 결과를 알리기 전에 죽음 | 생성 실패로 보고 롤백한다. 에러에 shim의 종료 상태와 `shim.log`의 끝부분을 붙인다 |
+| gocker가 shim의 결과를 받기 전에 죽음 | shim이 runc 컨테이너를 지우고 끝난다. 레코드와 번들은 남고 `rm`으로 지울 수 있다 |
+| shim이 강제로 죽음 | 컨테이너는 계속 실행되고 `stop`, `rm`도 된다. 종료 코드는 기록되지 않는다 |
+| shim이 종료 코드를 기록하지 못함 | `shim.log`에 에러를 남기고 끝난다 |
 | `rm` | runc 컨테이너 → 번들 → 레코드 순서로 지운다 |
 | `rm` 도중 실패 | 거기서 멈추고 에러를 반환한다. 번들과 레코드는 남는다 |
 | `rm`에서 runc 컨테이너나 번들이 이미 없음 | 정상으로 본다. 다음 단계로 넘어간다 |
@@ -119,6 +134,7 @@
 |---|---|---|---|
 | 컨테이너 잠금 | `state/<id>.lock` | 생성 전체, `start`, `stop`, `rm`, 종료 코드 기록 | 컨테이너 하나 |
 | 이름 잠금 | `state/names.lock` | 이름 중복 검사에서 레코드 기록까지 | 저장소 전체 |
+| shim 잠금 | `containers/<id>/shim.lock` | shim이 살아 있는 동안 (배타). `stop`과 `rm`은 풀렸는지 확인만 한다(공유, 기다리지 않음) | 컨테이너 하나 |
 | 이미지 내용 잠금 | `images/content.lock` | `pull` 전체와 레이어를 푸는 동안(공유), 레이어 정리(배타, 기다리지 않음) | 이미지 저장소 전체 |
 | 이미지 목록 잠금 | `images/index.lock` | `index.json`을 읽고 고쳐 쓰는 동안 | 이미지 저장소 전체 |
 
@@ -127,7 +143,9 @@
 - 두 잠금을 함께 잡을 때는 항상 컨테이너 잠금이 먼저다.
 - 이름 잠금은 레코드를 쓴 직후에 푼다. rootfs 해제와 `runc create`는 이름 잠금 밖에서 한다.
 - `stop`은 대기하는 동안 컨테이너 잠금을 쥐고 있다. 그동안 같은 컨테이너에 대한 다른 명령은 기다린다.
-- 포그라운드 `run`은 컨테이너가 실행되는 동안 잠금을 쥐지 않는다. 그래서 다른 터미널에서 `stop`할 수 있다.
+- 포그라운드 `run`과 shim은 컨테이너가 실행되는 동안 컨테이너 잠금을 쥐지 않는다. 그래서 다른 터미널에서 `stop`할 수 있다.
+- shim은 자신을 띄운 gocker가 컨테이너 잠금을 쥐고 기다리는 동안 컨테이너를 만든다. 그래서 결과를 알리기 전에는 이 잠금을 잡지 않는다.
+- `stop`과 `rm`은 컨테이너 잠금을 푼 뒤에 shim을 기다린다. shim이 종료 코드를 기록하려면 이 잠금이 필요하므로, 쥔 채로 기다리면 서로를 기다리게 된다.
 - 이미지 정리는 내용 잠금을 바로 얻지 못하면(다른 gocker가 받는 중) 지우지 않고 넘어간다. 남은 레이어는 다음 정리가 지운다.
 - 컨테이너를 만들 때는 컨테이너 잠금을 잡은 채 이미지 내용 잠금(공유)을 잡는다. 반대 순서로 잡는 곳은 없다. 이미지 잠금 둘을 함께 잡을 때는 내용 잠금이 먼저다.
 
@@ -219,10 +237,12 @@ ctx를 가장 먼저 확인한다. 취소로 runc가 죽으면 stderr의 내용�
 
 | 상수 | 값 | 위치 | 쓰임 |
 |---|---|---|---|
-| `defaultStopTimeout` | 10초 | [stop.go](../pkg/runtime/stop.go) | `stop`에서 SIGTERM 뒤 대기 |
+| `defaultStopTimeout` | 10초 | [stop.go](../pkg/runtime/stop.go) | `stop`에서, 그리고 shim이 SIGTERM을 받았을 때 종료 신호 뒤 대기 |
 | `defaultStopPollInterval` | 200ms | [stop.go](../pkg/runtime/stop.go) | `stop`의 종료 확인 주기 |
 | `defaultKillWaitTimeout` | 5초 | [stop.go](../pkg/runtime/stop.go) | SIGKILL 뒤 종료 확인 (`stop`, 취소 공통) |
 | `defaultCancelStopTimeout` | 2초 | [run.go](../pkg/runtime/run.go) | 포그라운드 취소에서 SIGTERM 뒤 대기 |
+| `defaultShimExitTimeout` | 5초 | [runtime/shim.go](../pkg/runtime/shim.go) | `stop`, `rm`에서 shim이 끝나기를 기다리는 시간 |
+| `watchInterval` | 10ms | [shim/lock.go](../pkg/shim/lock.go) | shim이 끝났는지 확인하는 주기 |
 | `ptyDrainTimeout` | 500ms | [run.go](../pkg/runtime/run.go) | 컨테이너 종료 뒤 남은 PTY 출력을 기다리는 시간 |
 | `consoleMasterTimeout` | 5초 | [console_linux.go](../pkg/runc/console_linux.go) | `runc create` 뒤 PTY master 수신 대기 |
 | `minIDPrefixLen` | 4 | [resolve.go](../pkg/runtime/resolve.go) | ID 접두어로 인정하는 최소 길이 |
