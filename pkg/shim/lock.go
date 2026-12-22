@@ -46,25 +46,36 @@ func Watch(path string) (*Watcher, error) {
 	return &Watcher{lock: f}, nil
 }
 
+// Alive : shim이 아직 살아 있는지 확인한다. 기다리지 않는다.
+func (w *Watcher) Alive() (bool, error) {
+	if w.lock == nil {
+		return false, nil
+	}
+	fd := int(w.lock.Fd())
+	for {
+		// 공유 잠금으로 확인하므로 여러 명령이 동시에 확인해도 서로를 shim으로 착각하지 않는다
+		err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB)
+		switch {
+		case err == nil:
+			return false, syscall.Flock(fd, syscall.LOCK_UN)
+		case errors.Is(err, syscall.EWOULDBLOCK):
+			return true, nil
+		case !errors.Is(err, syscall.EINTR):
+			return false, fmt.Errorf("check shim lock: %w", err)
+		}
+	}
+}
+
 // Wait : shim이 끝날 때까지 최대 timeout 동안 기다린다. shim이 없거나 이미 끝났으면 바로 반환한다.
 func (w *Watcher) Wait(ctx context.Context, timeout time.Duration) error {
-	if w.lock == nil {
-		return nil
-	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(watchInterval)
 	defer ticker.Stop()
 
-	fd := int(w.lock.Fd())
 	for {
-		// 공유 잠금으로 확인하므로 여러 명령이 동시에 기다려도 서로를 shim으로 착각하지 않는다
-		err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB)
-		if err == nil {
-			return syscall.Flock(fd, syscall.LOCK_UN)
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			return fmt.Errorf("check shim lock: %w", err)
+		if alive, err := w.Alive(); err != nil || !alive {
+			return err
 		}
 		select {
 		case <-ctx.Done():

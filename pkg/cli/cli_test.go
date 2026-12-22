@@ -102,6 +102,10 @@ func (m *mockRuntime) Get(ctx context.Context, id string) (*runtime.ContainerMet
 	return nil, fmt.Errorf("container %q not found", id)
 }
 
+func (m *mockRuntime) Logs(ctx context.Context, ref string, opts runtime.LogOptions) error {
+	return nil
+}
+
 func (m *mockRuntime) Shim(ctx context.Context, id string, ready func(error) error) error {
 	return fmt.Errorf("the shim must not run in this test")
 }

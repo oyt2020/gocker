@@ -147,6 +147,15 @@ func Enter() (ctx context.Context, notify func(result error) error, err error) {
 			msg = result.Error()
 		}
 		_, err := pipe.WriteString(msg)
+		if result == nil {
+			protectFromOOM()
+		}
 		return errors.Join(err, pipe.Close())
 	}, nil
+}
+
+// protectFromOOM : 메모리가 부족할 때 커널이 shim을 고르지 않게 한다. shim이 죽으면 컨테이너의 출력이 갈 곳을 잃고 종료 코드도 남지 않는데,
+// 쓰는 메모리는 몇 MB뿐이라 죽여도 얻는 것이 없다. 이 값은 자식에게 이어지므로 컨테이너가 만들어진 뒤에 불러야 한다.
+func protectFromOOM() {
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("-999"), 0) // 실패하면 보호받지 못할 뿐이다 (root가 아닐 때 등)
 }

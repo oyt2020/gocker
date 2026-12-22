@@ -50,6 +50,7 @@ type ContainerRuntime interface {
 	Delete(ctx context.Context, ref string, force bool) error
 	List(ctx context.Context, all bool) ([]*ContainerMetadata, error)
 	Get(ctx context.Context, ref string) (*ContainerMetadata, error)
+	Logs(ctx context.Context, ref string, opts LogOptions) error
 	// Shim : 백그라운드 컨테이너를 맡는 shim 프로세스의 본체 (shim.go). 사용자가 부르는 기능이 아니다.
 	Shim(ctx context.Context, id string, ready func(error) error) error
 }
@@ -228,17 +229,36 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, launch fun
 
 // processIO 컨테이너 프로세스의 표준 입출력
 type processIO struct {
-	// terminal PTY를 할당한다. 이때 출력은 stderr까지 모두 stdout으로 나오고(nil이면 버린다), 입력은 terminal.copyInput으로 넣는다.
+	// terminal PTY를 할당한다. 이때 출력은 stderr까지 모두 stdout으로 나오고, 입력은 containerProcess.copyInput으로 넣는다.
 	terminal bool
-	stdin    *os.File  // nil이면 /dev/null
-	stdout   io.Writer // nil이면 container.log
-	stderr   io.Writer // nil이면 container.log
+	stdin    *os.File // nil이면 /dev/null
+	// stdout / stderr nil이면 버린다. *os.File이면 컨테이너에 직접 연결하고(PTY가 없을 때), 그 밖의 Writer면 파이프로 받아 옮긴다.
+	stdout io.Writer
+	stderr io.Writer
 }
 
 // containerProcess 만들어진 컨테이너의 init 프로세스. 이것을 만든 gocker 프로세스(포그라운드 run 또는 shim)가 끝까지 맡는다.
 type containerProcess struct {
 	pid      int
-	terminal *terminal // 가상 터미널이 없으면 nil. 컨테이너가 끝난 뒤 닫을 책임은 맡은 쪽에 있다.
+	terminal *os.File        // PTY의 master 쪽. 가상 터미널이 없으면 nil
+	outputs  []*outputCopier // 이 프로세스가 옮기는 출력 (PTY 하나, 또는 표준 출력과 표준 에러의 파이프 둘)
+}
+
+// copyInput : input에서 읽은 것을 컨테이너의 가상 터미널에 입력하기 시작한다. 터미널이나 input이 없으면 아무것도 하지 않는다.
+func (p containerProcess) copyInput(input io.Reader) {
+	if p.terminal != nil && input != nil {
+		go func() { _, _ = io.Copy(p.terminal, input) }()
+	}
+}
+
+// closeOutput : 컨테이너가 남긴 출력을 마저 옮기고, 출력이 나오던 PTY나 파이프를 닫는다. 컨테이너가 끝난 뒤에 부른다.
+// 여러 번 불러도 된다. 옮기지 못한 출력이 있었으면 그 원인을 반환한다.
+func (p containerProcess) closeOutput() error {
+	var errs []error
+	for _, output := range p.outputs {
+		errs = append(errs, output.close())
+	}
+	return errors.Join(errs...)
 }
 
 // runcCreate : 준비된 번들로 `runc create`를 실행한다. 이 함수를 부른 프로세스가 컨테이너의 부모가 되려면
@@ -246,6 +266,11 @@ type containerProcess struct {
 //
 // 실패해도 runc 컨테이너가 남아 있을 수 있다 (master를 받지 못한 경우 등). 치우는 것은 create의 롤백이 맡는다.
 func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) (proc containerProcess, err error) {
+	defer func() {
+		if err != nil {
+			_ = proc.closeOutput()
+		}
+	}()
 	layout := r.bundleMgr.Layout()
 
 	ioOpts := &runc.IOOption{RuncLogPath: layout.RuncLogPath(id)}
@@ -260,25 +285,36 @@ func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) 
 		defer console.Close()
 		ioOpts.ConsoleSocket = console.Path()
 	} else {
-		// Non-terminal mode: fd를 컨테이너에 그대로 물려준다. 복사하는 고루틴이 없으므로 입력의 끝(EOF)도 자연스럽게 전달된다.
+		// Non-terminal mode: 파일은 fd를 컨테이너에 그대로 물려준다. 복사하는 고루틴이 없으므로 입력의 끝(EOF)도 자연스럽게 전달된다.
 		// nil *os.File을 인터페이스에 그대로 넣으면 "nil이 아닌 인터페이스"가 되므로 반드시 nil 검사 후 대입한다.
 		if pio.stdin != nil {
 			ioOpts.Stdin = pio.stdin
 		}
-		ioOpts.Stdout = pio.stdout
-		ioOpts.Stderr = pio.stderr
-		if ioOpts.Stdout == nil || ioOpts.Stderr == nil {
-			lf, err := r.openLog(id)
+		// 컨테이너에 넘긴 파이프의 쓰는 쪽은 반환할 때 닫는다. 컨테이너만 쥐고 있어야 컨테이너가 끝났을 때 출력의 끝(EOF)이 온다.
+		var passed []*os.File
+		defer func() {
+			for _, f := range passed {
+				_ = f.Close()
+			}
+		}()
+		connect := func(dst io.Writer) (io.Writer, error) {
+			if _, isFile := dst.(*os.File); isFile || dst == nil {
+				return dst, nil
+			}
+			// os/exec에 Writer를 그대로 넘기면 `runc create`가 컨테이너의 출력이 끝날 때까지 반환하지 않으므로 파이프를 직접 만든다
+			src, containerEnd, err := os.Pipe()
 			if err != nil {
-				return proc, err
+				return nil, fmt.Errorf("create output pipe: %w", err)
 			}
-			defer lf.Close()
-			if ioOpts.Stdout == nil {
-				ioOpts.Stdout = lf
-			}
-			if ioOpts.Stderr == nil {
-				ioOpts.Stderr = lf
-			}
+			passed = append(passed, containerEnd)
+			proc.outputs = append(proc.outputs, copyOutput(src, dst))
+			return containerEnd, nil
+		}
+		if ioOpts.Stdout, err = connect(pio.stdout); err != nil {
+			return proc, err
+		}
+		if ioOpts.Stderr, err = connect(pio.stderr); err != nil {
+			return proc, err
 		}
 	}
 
@@ -296,18 +332,10 @@ func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) 
 		if err != nil {
 			return proc, fmt.Errorf("receive pty master: %w", err)
 		}
-		proc.terminal = newTerminal(master, pio.stdout)
+		proc.terminal = master
+		proc.outputs = append(proc.outputs, copyOutput(master, pio.stdout))
 	}
 	return proc, nil
-}
-
-// openLog : 컨테이너의 출력을 이어 쓸 container.log를 연다
-func (r *runcRuntime) openLog(id string) (*os.File, error) {
-	f, err := os.OpenFile(r.bundleMgr.Layout().LogFilePath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("open container log file: %w", err)
-	}
-	return f, nil
 }
 
 // deleteRunc : runc 컨테이너를 삭제한다. 이미 없는 것은 정상으로 본다.

@@ -81,7 +81,7 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	}
 
 	// stdio 연결 정책은 CLI가 결정한다:
-	//   - detach: 출력 대상을 지정하지 않음 → 런타임이 container.log로 기록 (gocker의 stdout을 물고 있지 않도록)
+	//   - detach: 출력 대상을 지정하지 않음 → shim이 container.log에 기록 (gocker의 stdout을 물고 있지 않도록)
 	//   - foreground: 컨테이너 출력을 현재 터미널로 연결
 	//   - 표준 입력: TTY(-t)면 키 입력을 전달하기 위해 항상 연결하고, TTY가 아니면 -i를 준 경우에만 연결한다
 	//     (예: echo x | gocker run -i alpine cat). 연결하지 않으면 컨테이너의 stdin은 /dev/null이다.

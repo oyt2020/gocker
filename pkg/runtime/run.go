@@ -34,9 +34,8 @@ type RunOptions struct {
 	//   - terminal 모드   : PTY master로 복사한다
 	//   - terminal 아님   : 컨테이너 프로세스의 stdin에 직접 연결한다. *os.File이어야 한다 (ErrStdinNotFile)
 	Stdin io.Reader
-	// Stdout / Stderr 컨테이너의 출력 대상. terminal 모드에서는 둘이 합쳐져 Stdout으로만 나온다.
-	// nil이면 terminal 모드에서는 버리고, 아니면 container.log에 기록한다.
-	// runc 자식 프로세스에 직접 연결되므로 *os.File을 권장한다 (파이프 복사 고루틴 / FD 상속 데드락 방지).
+	// Stdout / Stderr 컨테이너의 출력 대상. terminal 모드에서는 둘이 합쳐져 Stdout으로만 나온다. nil이면 버린다.
+	// terminal 모드가 아닐 때 *os.File이면 컨테이너에 직접 연결하고, 그 밖의 Writer면 파이프로 받아 옮긴다.
 	Stdout io.Writer
 	Stderr io.Writer
 }
@@ -112,8 +111,8 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	}
 
 	// 어느 경로로 반환하든 그 전에 출력을 모두 옮긴다. 그래서 호출자가 곧바로 자기 터미널의 raw 모드를 풀어도 컨테이너의 출력이 섞이지 않는다.
-	defer func() { _ = proc.terminal.close() }()
-	proc.terminal.copyInput(opts.Stdin)
+	defer func() { _ = proc.closeOutput() }()
+	proc.copyInput(opts.Stdin)
 
 	if err := r.start(ctx, id); err != nil {
 		err = fmt.Errorf("start container: %w", err)
@@ -135,7 +134,7 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	result.ExitCode = exit.code
 	// 종료 코드를 먼저 기록한다. 남은 출력을 옮기는 일은 받는 쪽이 느리면(예: `| less`) 오래 걸릴 수 있다.
 	err = r.recordExit(id, exit)
-	return result, errors.Join(err, proc.terminal.close())
+	return result, errors.Join(err, proc.closeOutput())
 }
 
 // createForeground : shim 없이 gocker가 직접 `runc create`를 실행해 컨테이너의 부모가 된다. 호출 전에 reaper.Adopt가 불려 있어야 한다.

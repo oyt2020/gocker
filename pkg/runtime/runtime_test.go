@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -18,7 +19,9 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/oyt2020/gocker/pkg/bundle"
+	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/oci"
+	"github.com/oyt2020/gocker/pkg/reaper"
 	"github.com/oyt2020/gocker/pkg/runc"
 	"github.com/oyt2020/gocker/pkg/store"
 )
@@ -66,7 +69,7 @@ type fakeRunc struct {
 	createErr error
 	startErr  error
 	waitErr   error  // Console.WaitMaster가 반환할 에러
-	output    string // start 시 컨테이너가 터미널에 쓰는 출력
+	output    string // start 시 컨테이너가 쓰는 출력
 	console   *fakeConsole
 	deleted   []string
 	onCreate  func() // Create 진입 시 호출 (호출 순서 검증용)
@@ -78,7 +81,9 @@ type fakeRunc struct {
 	stateErr      error
 	deleteErr     error
 
-	createStdin io.Reader // 마지막 Create에 전달된 표준 입력
+	createStdin io.Reader  // 마지막 Create에 전달된 표준 입력
+	stdio       []*os.File // 컨테이너가 물려받은 표준 출력과 표준 에러 (가상 터미널이 없을 때)
+	holdOutput  bool       // true면 start 후에도 출력을 닫지 않는다. 테스트가 write로 출력하고 closeOutput으로 닫는다
 
 	lastID    string              // 마지막으로 만든 컨테이너
 	events    []string            // 컨테이너가 겪은 일의 순서: "kill:SIGTERM"(runc kill), "signal:SIGTERM"(부모가 직접 보낸 신호), "delete"
@@ -89,6 +94,50 @@ func (f *fakeRunc) eventLog() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.events...)
+}
+
+// dupFile : 프로세스가 파일을 물려받은 것처럼 복제한다. 원본을 닫아도 살아 있다.
+func dupFile(f *os.File) *os.File {
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		panic(err)
+	}
+	return os.NewFile(uintptr(fd), f.Name())
+}
+
+// write : 컨테이너가 출력한다. 가상 터미널이 있으면 어느 출처든 터미널로 나온다.
+func (f *fakeRunc) write(stream logs.Stream, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.writeLocked(stream, text)
+}
+
+func (f *fakeRunc) writeLocked(stream logs.Stream, text string) (err error) {
+	switch {
+	case f.console != nil:
+		_, err = f.console.slave.WriteString(text)
+	case len(f.stdio) == 2 && stream == logs.Stderr:
+		_, err = f.stdio[1].WriteString(text)
+	case len(f.stdio) > 0:
+		_, err = f.stdio[0].WriteString(text)
+	}
+	return err
+}
+
+// closeOutput : 컨테이너의 프로세스가 모두 끝나 커널이 출력을 닫는다
+func (f *fakeRunc) closeOutput() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closeOutputLocked()
+}
+
+func (f *fakeRunc) closeOutputLocked() {
+	if f.console != nil && f.console.slave != nil {
+		_ = f.console.slave.Close()
+	}
+	for _, file := range f.stdio {
+		_ = file.Close()
+	}
 }
 
 func (f *fakeRunc) setDeleteErr(err error) {
@@ -207,9 +256,14 @@ func (f *fakeRunc) Create(ctx context.Context, id, bundleDir, pidFile string, io
 	if f.createErr != nil {
 		return f.createErr
 	}
-	f.createStdin = nil
+	f.createStdin, f.stdio = nil, nil
 	if ioOpts != nil {
 		f.createStdin = ioOpts.Stdin
+		for _, w := range []io.Writer{ioOpts.Stdout, ioOpts.Stderr} {
+			if file, ok := w.(*os.File); ok {
+				f.stdio = append(f.stdio, dupFile(file))
+			}
+		}
 	}
 	// 실제 runc create처럼 컨테이너 init PID를 pid 파일에 기록한다
 	if pidFile != "" {
@@ -225,6 +279,8 @@ func (f *fakeRunc) Create(ctx context.Context, id, bundleDir, pidFile string, io
 		f.console.mu.Lock()
 		f.console.master, f.console.slave = r, w
 		f.console.mu.Unlock()
+	} else {
+		f.console = nil
 	}
 	f.status[id] = runc.StatusCreated
 	f.lastID = id
@@ -237,10 +293,12 @@ func (f *fakeRunc) Start(ctx context.Context, id string) error {
 	if f.startErr != nil {
 		return f.startErr
 	}
-	// 컨테이너가 출력을 쓰고 곧바로 종료한 상황: slave가 닫혀 master 쪽 읽기가 끝난다
-	if f.console != nil && f.console.slave != nil {
-		_, _ = f.console.slave.Write([]byte(f.output))
-		_ = f.console.slave.Close()
+	// 컨테이너가 출력을 쓰고 곧바로 종료한 상황: 컨테이너 쪽이 닫혀 읽는 쪽도 끝난다
+	if f.output != "" {
+		_ = f.writeLocked(logs.Stdout, f.output)
+	}
+	if !f.holdOutput {
+		f.closeOutputLocked()
 	}
 	if f.keepRunning {
 		f.status[id] = runc.StatusRunning
@@ -278,6 +336,7 @@ func (f *fakeRunc) deliver(id, via, signal string) {
 	stopped := !f.ignoreSignals[signal]
 	if stopped {
 		f.status[id] = runc.StatusStopped
+		f.closeOutputLocked()
 	}
 	onStopped := f.onStopped
 	f.mu.Unlock()
@@ -297,6 +356,7 @@ func (f *fakeRunc) Delete(ctx context.Context, id string, force bool) error {
 		return fmt.Errorf("container %q: %w", id, runc.ErrNotFound)
 	}
 	delete(f.status, id)
+	f.closeOutputLocked()
 	f.deleted = append(f.deleted, id)
 	f.events = append(f.events, "delete")
 	return nil
@@ -337,8 +397,8 @@ type fakeLauncher struct {
 func (f *fakeLauncher) Launch(ctx context.Context, id, logPath string) error {
 	if f.alive == nil {
 		proc, err := f.rt.shimCreate(ctx, id)
-		if proc.terminal != nil {
-			_ = proc.terminal.master.Close() // 프로세스가 죽으면 커널이 닫는다
+		for _, output := range proc.outputs {
+			_ = output.src.Close() // 프로세스가 죽으면 커널이 닫는다
 		}
 		return err
 	}
@@ -805,6 +865,20 @@ func TestRun_DetachWithRemoveIsRejected(t *testing.T) {
 	}
 	if len(e.runc.deleted) != 0 || e.reaper.adoptCount() != 0 {
 		t.Fatalf("rejected run must not touch runc or the reaper")
+	}
+}
+
+// 가상 터미널이 없어도 파일이 아닌 곳으로 출력을 받을 수 있다. 반환한 시점에는 모두 옮겨져 있다.
+func TestRun_ForegroundCopiesOutputToWriter(t *testing.T) {
+	e := newTestEnv(t)
+	e.runc.output = "hello\n"
+
+	var out bytes.Buffer
+	if _, err := e.rt.Run(context.Background(), RunOptions{Stdout: &out}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.String() != "hello\n" {
+		t.Fatalf("output = %q", out.String())
 	}
 }
 
@@ -1533,15 +1607,20 @@ func liveShimEnv(t *testing.T, exitCodes map[string]int) *testEnv {
 	e.shimReaper.keepRunning()
 	e.runc.onStopped = func(signal string) { e.shimReaper.release(exitCodes[signal]) }
 	t.Cleanup(func() { // 임시 디렉터리가 지워지기 전에 shim이 마지막 기록을 마치게 한다
+		e.runc.closeOutput()
 		e.shimReaper.release(0)
 		e.shims.wg.Wait()
 	})
 	return e
 }
 
-func (e *testEnv) runDetached(t *testing.T) string {
+func (e *testEnv) runDetached(t *testing.T, opts ...CreateOptions) string {
 	t.Helper()
-	res, err := e.rt.Run(context.Background(), RunOptions{Detach: true})
+	run := RunOptions{Detach: true}
+	if len(opts) > 0 {
+		run.CreateOptions = opts[0]
+	}
+	res, err := e.rt.Run(context.Background(), run)
 	if err != nil {
 		t.Fatalf("run -d: %v", err)
 	}
@@ -1594,13 +1673,42 @@ func TestShim_RecordsExitOfDetachedContainer(t *testing.T) {
 	assertEvents(t, e) // 스스로 끝난 컨테이너에는 신호를 보내지 않는다
 }
 
-func (e *testEnv) readLog(t *testing.T, id string) string {
+// readLogs : 지금까지의 로그. 표준 출력과 표준 에러를 나눠서 돌려준다
+func (e *testEnv) readLogs(t *testing.T, id string) (stdout, stderr string) {
 	t.Helper()
-	data, err := os.ReadFile(e.layout.LogFilePath(id))
-	if err != nil {
-		t.Fatalf("read container.log: %v", err)
+	var out, errOut bytes.Buffer
+	if err := e.rt.Logs(context.Background(), id, LogOptions{Stdout: &out, Stderr: &errOut}); err != nil {
+		t.Fatalf("logs: %v", err)
 	}
-	return string(data)
+	return out.String(), errOut.String()
+}
+
+// 가상 터미널이 없는 컨테이너의 출력은 shim이 파이프로 받아, 출처와 시각을 붙여 container.log에 남긴다
+func TestShim_LogsOutputWithTimeAndStream(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.holdOutput = true
+	begin := time.Now()
+	id := e.runDetached(t)
+	_ = e.runc.write(logs.Stdout, "to stdout\n")
+	_ = e.runc.write(logs.Stderr, "to stderr\n")
+	e.runc.closeOutput()
+	e.shimReaper.release(0)
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+
+	if out, errOut := e.readLogs(t, id); out != "to stdout\n" || errOut != "to stderr\n" {
+		t.Fatalf("stdout = %q, stderr = %q", out, errOut)
+	}
+	var out bytes.Buffer
+	if err := e.rt.Logs(context.Background(), id, LogOptions{Timestamps: true, Stdout: &out, Stderr: io.Discard}); err != nil {
+		t.Fatalf("logs -t: %v", err)
+	}
+	stamp, text, _ := strings.Cut(out.String(), " ")
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil || text != "to stdout\n" || at.Before(begin) || at.After(time.Now()) {
+		t.Fatalf("line with timestamp = %q (%v)", out.String(), err)
+	}
 }
 
 // create -t: 터미널은 shim이 컨테이너가 끝날 때까지 쥐고 있고, 거기서 나온 출력을 container.log로 옮긴다
@@ -1613,7 +1721,7 @@ func TestShim_KeepsTerminalAndLogsOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, err := e.runc.console.slave.Write([]byte("before start\r\n")); err != nil {
+	if err := e.runc.write(logs.Stdout, "before start\r\n"); err != nil {
 		t.Fatalf("the terminal must stay open after create returns: %v", err)
 	}
 	if err := e.rt.Start(ctx, meta.ID); err != nil {
@@ -1624,33 +1732,34 @@ func TestShim_KeepsTerminalAndLogsOutput(t *testing.T) {
 		t.Fatalf("shim: %v", err)
 	}
 	e.assertExitCode(t, meta.ID, 5)
-	if log := e.readLog(t, meta.ID); log != "before start\r\nhello from pty\r\n" {
-		t.Fatalf("container.log = %q", log)
+	if out, _ := e.readLogs(t, meta.ID); out != "before start\r\nhello from pty\r\n" {
+		t.Fatalf("logs = %q", out)
 	}
 }
 
 // 종료 코드가 보이는 순간에는 container.log도 완성되어 있다
 func TestShim_LogIsCompleteWhenExitIsRecorded(t *testing.T) {
-	e := liveShimEnv(t, nil)
-	var id, seen string
-	e.shims.rt.store = exitHook{e.store, func() { seen = e.readLog(t, id) }}
+	for name, tty := range map[string]bool{"pipe": false, "terminal": true} {
+		t.Run(name, func(t *testing.T) {
+			e := liveShimEnv(t, nil)
+			e.runc.holdOutput = true
+			var id, seen string
+			e.shims.rt.store = exitHook{e.store, func() { seen, _ = e.readLogs(t, id) }}
 
-	meta, err := e.rt.Create(context.Background(), CreateOptions{Terminal: true})
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	id = meta.ID
-	// 컨테이너가 끝났을 때 마지막 출력이 아직 터미널에 남아 있는 상황
-	time.AfterFunc(100*time.Millisecond, func() {
-		_, _ = e.runc.console.slave.Write([]byte("last words\r\n"))
-		_ = e.runc.console.slave.Close()
-	})
-	e.shimReaper.release(0)
-	if err := e.waitShim(t); err != nil {
-		t.Fatalf("shim: %v", err)
-	}
-	if seen != "last words\r\n" {
-		t.Fatalf("container.log = %q when the exit code was recorded", seen)
+			id = e.runDetached(t, CreateOptions{Terminal: tty})
+			// 컨테이너가 끝났을 때 마지막 출력이 아직 옮겨지지 않은 상황
+			time.AfterFunc(100*time.Millisecond, func() {
+				_ = e.runc.write(logs.Stdout, "last words\n")
+				e.runc.closeOutput()
+			})
+			e.shimReaper.release(0)
+			if err := e.waitShim(t); err != nil {
+				t.Fatalf("shim: %v", err)
+			}
+			if seen != "last words\n" {
+				t.Fatalf("log = %q when the exit code was recorded", seen)
+			}
+		})
 	}
 }
 
@@ -1659,23 +1768,24 @@ type unpackFunc func(dir string) error
 
 func (f unpackFunc) Unpack(_ context.Context, dir string) error { return f(dir) }
 
-// 터미널의 출력을 로그에 쓰지 못해도 컨테이너는 멈추지 않고 종료 코드도 기록된다. 이유는 shim이 (shim.log에) 남긴다.
+// 로그를 쓰지 못해도 컨테이너는 멈추지 않고 종료 코드도 기록된다. 이유는 shim이 (shim.log에) 남긴다.
 func TestShim_ReportsLostOutput(t *testing.T) {
-	e := liveShimEnv(t, nil)
-	e.runc.output = "hello from pty\r\n"
-	fullDisk := unpackFunc(func(dir string) error { // 쓸 때마다 "공간 없음"으로 실패하는 장치
-		return os.Symlink("/dev/full", filepath.Join(filepath.Dir(dir), bundle.LogFileName))
-	})
+	for name, tty := range map[string]bool{"pipe": false, "terminal": true} {
+		t.Run(name, func(t *testing.T) {
+			e := liveShimEnv(t, nil)
+			e.runc.output = "hello\n"
+			fullDisk := unpackFunc(func(dir string) error { // 쓸 때마다 "공간 없음"으로 실패하는 장치
+				return os.Symlink("/dev/full", filepath.Join(filepath.Dir(dir), bundle.LogFileName))
+			})
 
-	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{Terminal: true, RootFS: fullDisk}, Detach: true})
-	if err != nil {
-		t.Fatalf("run -d -t: %v", err)
+			id := e.runDetached(t, CreateOptions{Terminal: tty, RootFS: fullDisk})
+			e.shimReaper.release(3)
+			if err := e.waitShim(t); !errors.Is(err, unix.ENOSPC) {
+				t.Fatalf("shim error = %v, want the reason the output was lost", err)
+			}
+			e.assertExitCode(t, id, 3)
+		})
 	}
-	e.shimReaper.release(3)
-	if err := e.waitShim(t); !errors.Is(err, unix.ENOSPC) {
-		t.Fatalf("shim error = %v, want the reason the output was lost", err)
-	}
-	e.assertExitCode(t, res.ID, 3)
 }
 
 // 출력을 기록할 수 없으면 컨테이너를 만들지 않는다
@@ -1686,13 +1796,69 @@ func TestShim_LogOpenFailureFailsCreate(t *testing.T) {
 		return os.Mkdir(filepath.Join(filepath.Dir(dir), bundle.LogFileName), 0755)
 	})
 
-	if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id, Terminal: true, RootFS: blocked}); !errors.Is(err, unix.EISDIR) {
+	if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id, RootFS: blocked}); !errors.Is(err, unix.EISDIR) {
 		t.Fatalf("create error = %v, want the reason container.log cannot be opened", err)
 	}
 	if err := e.waitShim(t); err == nil {
 		t.Fatalf("the shim must fail as well")
 	}
 	e.assertNoTrace(t, id)
+}
+
+// processRunc : 네임스페이스 없이 프로세스만 띄우는 runc. 실제 runc처럼 create는 바로 끝나고 "컨테이너"는 남아서 출력을 계속한다.
+const processRunc = `#!/bin/sh
+case "$1" in
+--log) sh "$(dirname "$0")/container.sh" & echo $! > "$7" ;; # --log <파일> create --bundle <디렉터리> --pid-file <파일> <id>
+state) echo '{"status":"created"}' ;; # 저장된 상태를 그대로 쓰게 한다
+esac
+`
+
+// 실제 프로세스와 파이프로 확인한다: runc create가 출력을 기다리지 않고 끝나고, 큰 출력도 모두 기록되고, 출력의 끝을 놓치지 않는다
+func TestShim_WithRealProcess(t *testing.T) {
+	dir := t.TempDir()
+	container := `sleep 0.2
+echo "flags $(awk '/^flags/{print $2}' /proc/self/fdinfo/1)"
+seq 1 50000
+echo oops >&2
+exit 9
+`
+	for name, content := range map[string]string{"runc": processRunc, "container.sh": container} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0755); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	bm := bundle.NewBundleManager(bundle.NewLayout(t.TempDir()))
+	rc := runc.NewRuncClient(filepath.Join(dir, "runc"))
+	st := store.NewFileStore(bm.Layout().StateDir())
+	shims := &fakeLauncher{
+		rt:    NewContainerRuntime(bm, nil, rc, st, reaper.New(), nil).(*runcRuntime),
+		alive: make(chan error, 1),
+		ctx:   context.Background(),
+	}
+	e := &testEnv{rt: NewContainerRuntime(bm, nil, rc, st, nil, shims), shims: shims, store: st}
+
+	begin := time.Now()
+	id := e.runDetached(t)
+	if elapsed := time.Since(begin); elapsed > 150*time.Millisecond {
+		t.Errorf("run -d took %s: it must not wait for the container's output", elapsed)
+	}
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	e.assertExitCode(t, id, 9)
+	// 컨테이너가 끝나면 출력의 끝(EOF)이 바로 온다. shim이 파이프의 쓰는 쪽을 쥐고 있으면 더 나올까 봐 기다리게 된다.
+	if stored, _ := e.store.Get(id); time.Since(stored.FinishedAt) >= outputDrainTimeout {
+		t.Errorf("the shim took %s to finish after the container ended", time.Since(stored.FinishedAt))
+	}
+
+	out, errOut := e.readLogs(t, id)
+	flags, numbers, _ := strings.Cut(strings.TrimPrefix(out, "flags "), "\n")
+	if mode, err := strconv.ParseInt(flags, 8, 64); err != nil || mode&unix.O_NONBLOCK != 0 {
+		t.Errorf("the container's stdout must be blocking, flags = %q", flags) // 아니면 파이프가 찼을 때 출력을 잃는다
+	}
+	if lines := strings.Fields(numbers); len(lines) != 50000 || lines[49999] != "50000" || errOut != "oops\n" {
+		t.Errorf("logged %d of 50000 lines, stderr = %q", len(lines), errOut)
+	}
 }
 
 // 컨테이너를 만들지 못하면 원인을 gocker에 알리고 끝난다. gocker는 흔적을 남기지 않는다.
@@ -1719,12 +1885,17 @@ func TestShim_GockerDiedBeforeReady(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	broken := errors.New("broken pipe")
-	err = e.shims.rt.Shim(context.Background(), meta.ID, func(error) error { return broken })
+	var stray *os.File // 컨테이너가 죽어도 닫히지 않는 복제본으로 master가 닫혔는지 확인한다
+	err = e.shims.rt.Shim(context.Background(), meta.ID, func(error) error {
+		stray = dupFile(e.runc.console.slave)
+		return broken
+	})
+	defer stray.Close()
 	if !errors.Is(err, broken) {
 		t.Fatalf("shim error = %v, want the report failure", err)
 	}
 	assertEvents(t, e, "delete")
-	if _, err := e.runc.console.slave.Write([]byte("x")); err == nil {
+	if _, err := stray.Write([]byte("x")); err == nil {
 		t.Fatalf("the terminal must be closed when the shim gives up")
 	}
 	if err := e.rt.Delete(context.Background(), meta.ID, false); err != nil {
@@ -1795,4 +1966,96 @@ func TestStop_StuckShimIsReported(t *testing.T) {
 		t.Fatalf("expected an error when the shim does not end")
 	}
 	e.assertStored(t, id, StateStopped)
+}
+
+// logs -f: 새 출력을 이어서 보여 주다가, 컨테이너가 끝나면 마지막 출력까지 보여 주고 반환한다
+func TestLogs_FollowUntilContainerEnds(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.holdOutput = true
+	id := e.runDetached(t)
+	_ = e.runc.write(logs.Stdout, "first\n")
+
+	pr, pw := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := e.rt.Logs(context.Background(), id, LogOptions{Follow: true, Stdout: pw, Stderr: pw})
+		_ = pw.Close()
+		done <- err
+	}()
+	out := bufio.NewReader(pr)
+	expect := func(want string) {
+		t.Helper()
+		if line, err := out.ReadString('\n'); err != nil || line != want {
+			t.Fatalf("next line = %q, %v; want %q", line, err, want)
+		}
+	}
+	expect("first\n")
+	_ = e.runc.write(logs.Stderr, "second\n") // 따라가는 도중에 나온 출력
+	expect("second\n")
+
+	_ = e.runc.write(logs.Stdout, "last words\n")
+	e.runc.closeOutput()
+	e.shimReaper.release(0)
+	expect("last words\n")
+	if rest, _ := io.ReadAll(out); len(rest) != 0 {
+		t.Fatalf("unexpected output %q", rest)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+}
+
+// 로그를 출력하는 사이에 컨테이너가 마지막 출력을 남기고 끝나도 그것을 놓치지 않는다
+func TestLogs_FollowDoesNotMissOutputWrittenWhilePrinting(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.holdOutput = true
+	id := e.runDetached(t)
+	_ = e.runc.write(logs.Stdout, "first\n")
+
+	var out bytes.Buffer
+	var once sync.Once
+	stdout := writerFunc(func(p []byte) (int, error) {
+		once.Do(func() {
+			_ = e.runc.write(logs.Stdout, "last words\n")
+			e.runc.closeOutput()
+			e.shimReaper.release(0)
+			if err := e.waitShim(t); err != nil {
+				t.Errorf("shim: %v", err)
+			}
+		})
+		return out.Write(p)
+	})
+	if err := e.rt.Logs(context.Background(), id, LogOptions{Follow: true, Stdout: stdout, Stderr: io.Discard}); err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+	if out.String() != "first\nlast words\n" {
+		t.Fatalf("output = %q", out.String())
+	}
+}
+
+// 그만 보려고 취소하는 것은 에러가 아니다. 컨테이너는 계속 실행된다.
+func TestLogs_FollowCanceled(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	id := e.runDetached(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if err := e.rt.Logs(ctx, id, LogOptions{Follow: true, Stdout: io.Discard, Stderr: io.Discard}); err != nil {
+		t.Fatalf("logs: %v", err)
+	}
+	e.assertStored(t, id, StateRunning)
+}
+
+// 포그라운드 컨테이너의 출력은 저장하지 않는다. 빈 출력으로 얼버무리지 않고 로그가 없다고 알린다.
+func TestLogs_ForegroundContainerHasNone(t *testing.T) {
+	e := newTestEnv(t)
+	res, err := e.rt.Run(context.Background(), RunOptions{})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if err := e.rt.Logs(context.Background(), res.ID, LogOptions{Stdout: io.Discard, Stderr: io.Discard}); !errors.Is(err, ErrNoLog) {
+		t.Fatalf("logs error = %v, want ErrNoLog", err)
+	}
+	if err := e.rt.Logs(context.Background(), "no-such", LogOptions{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("logs error = %v, want ErrNotFound", err)
+	}
 }

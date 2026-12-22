@@ -14,7 +14,7 @@ import (
 const minIDPrefixLen = 4
 
 // 아래 공개 메서드들은 컨테이너 참조(ref: 전체 ID / ID 접두어 / 이름)를 받는다.
-// 참조를 전체 ID로 해석한 뒤, 정확한 ID만 다루는 내부 구현(start / stop / remove / get)에 위임한다.
+// 참조를 전체 ID로 해석한 뒤, 정확한 ID만 다루는 내부 구현(start / stop / remove / get / logs)에 위임한다.
 // 호출자(CLI)는 사용자가 입력한 문자열을 그대로 넘기면 된다.
 
 // Start : ref가 가리키는 컨테이너를 시작한다
@@ -51,6 +51,15 @@ func (r *runcRuntime) Get(ctx context.Context, ref string) (*ContainerMetadata, 
 		return nil, err
 	}
 	return r.get(ctx, id)
+}
+
+// Logs : ref가 가리키는 컨테이너가 남긴 출력을 보여 준다
+func (r *runcRuntime) Logs(ctx context.Context, ref string, opts LogOptions) error {
+	id, err := r.resolveID(ref)
+	if err != nil {
+		return err
+	}
+	return r.logs(ctx, id, opts)
 }
 
 // resolveID : 컨테이너 참조를 전체 ID로 변환한다.
