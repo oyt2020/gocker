@@ -22,6 +22,7 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	it := runCmd.Bool("it", false, "대화형 가상 터미널 할당 (-i -t)")
 	rootfs := runCmd.String("rootfs", "", "RootFS 아카이브 파일 경로 (기본값: "+image.DefaultRootFS+")")
 	hostname := runCmd.String("hostname", "", "컨테이너 호스트명 지정")
+	process := addProcessFlags(runCmd)
 
 	runCmd.Usage = func() {
 		fmt.Println("Usage: gocker run [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]")
@@ -35,6 +36,8 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 		fmt.Println("  gocker run -it alpine sh")
 		fmt.Println("\n  # 일회성 명령어 실행 후 자동 삭제")
 		fmt.Println("  gocker run --rm alpine echo 'Hello Gocker'")
+		fmt.Println("\n  # 환경 변수와 작업 디렉터리 지정")
+		fmt.Println("  gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'")
 		fmt.Println("\n  # 특정 RootFS 아카이브 지정 실행")
 		fmt.Println("  gocker run --rootfs assets/alpine-minirootfs.tar.gz sh")
 	}
@@ -54,12 +57,19 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	}
 
 	rootfsPath, cmdArgs := image.ResolveArgs(*rootfs, runCmd.Args())
+	proc, err := process.resolve(image.ArchiveConfig(), cmdArgs)
+	if err != nil {
+		return err
+	}
 
 	opts := runtime.RunOptions{
 		CreateOptions: runtime.CreateOptions{
 			Name:          *name,
 			RootfsTarPath: rootfsPath,
-			Command:       cmdArgs,
+			Command:       proc.Args,
+			Env:           proc.Env,
+			WorkingDir:    proc.WorkingDir,
+			StopSignal:    proc.StopSignal,
 			Terminal:      *tty,
 			Hostname:      *hostname,
 		},
