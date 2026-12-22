@@ -31,6 +31,12 @@ const (
 
 	// RuncLogFileName : runc 런타임 자체 진단/에러 로그 저장 파일
 	RuncLogFileName = "runc.log"
+
+	// ShimLogFileName : shim 프로세스의 에러 로그 저장 파일 (문제가 없으면 비어 있다)
+	ShimLogFileName = "shim.log"
+
+	// ShimLockFileName : shim이 살아 있는 동안 잡고 있는 잠금 파일 (shim 패키지 참고)
+	ShimLockFileName = "shim.lock"
 )
 
 // Layout : 컨테이너 파일 및 디렉터리 경로 관리
@@ -89,4 +95,14 @@ func (l *Layout) LogFilePath(id string) string {
 // RuncLogPath : /var/lib/gocker/containers/<container-id>/runc.log 반환
 func (l *Layout) RuncLogPath(id string) string {
 	return filepath.Join(l.BundleDir(id), RuncLogFileName)
+}
+
+// ShimLogPath : /var/lib/gocker/containers/<container-id>/shim.log 반환
+func (l *Layout) ShimLogPath(id string) string {
+	return filepath.Join(l.BundleDir(id), ShimLogFileName)
+}
+
+// ShimLockPath : /var/lib/gocker/containers/<container-id>/shim.lock 반환
+func (l *Layout) ShimLockPath(id string) string {
+	return filepath.Join(l.BundleDir(id), ShimLockFileName)
 }
