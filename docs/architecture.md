@@ -48,7 +48,7 @@ flowchart TD
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
-| `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 인자를 rootfs 아카이브 경로와 명령으로 분리 | HTTP 통신, 레이어 해제 |
+| `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지 인자를 rootfs 아카이브 경로와 명령으로 분리 | HTTP 통신, 레이어 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
 | `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
 | `pkg/containerd` | Phase 1에서 만든 containerd 클라이언트 | runc 기반 컨테이너 |

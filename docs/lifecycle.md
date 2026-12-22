@@ -86,7 +86,7 @@ stateDiagram-v2
 | 명령 | `CREATED` | `RUNNING` | `STOPPED` |
 |---|---|---|---|
 | `start` | 시작한다 | 실패 (이미 실행 중) | 실패 (다시 시작할 수 없음) |
-| `stop` | 중지하고 `STOPPED` 기록 | SIGTERM, 필요하면 SIGKILL 후 `STOPPED` 기록 | 성공 (신호를 보내지 않음) |
+| `stop` | 중지하고 `STOPPED` 기록 | 종료 신호(기본 SIGTERM), 필요하면 SIGKILL 후 `STOPPED` 기록 | 성공 (신호를 보내지 않음) |
 | `rm` | 삭제한다 | 실패. `-f`를 주면 강제 삭제 | 삭제한다 |
 | `ps` | `-a`일 때 표시 | 표시 | `-a`일 때 표시 |
 
@@ -135,7 +135,8 @@ stateDiagram-v2
 }
 ```
 
-- `name`과 `exitCode`는 값이 없으면 필드 자체가 없다.
+- `name`, `exitCode`, `stopSignal`(이미지가 지정한 종료 신호)은 값이 없으면 필드 자체가 없다.
+- `command`는 이미지의 Entrypoint까지 합친 전체 명령이다.
 - `pid`는 `RUNNING`일 때만 0이 아니다.
 - 레코드는 임시 파일에 쓰고 fsync한 뒤 rename한다. 쓰는 도중 중단돼도 기존 레코드가 깨지지 않는다.
 

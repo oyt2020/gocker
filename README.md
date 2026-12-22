@@ -171,6 +171,9 @@ gocker create [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]
 |---|---|
 | `--name` | 컨테이너 이름. 다른 컨테이너와 겹칠 수 없다 |
 | `--hostname` | 컨테이너 호스트명 (기본값: `gocker`) |
+| `-e KEY=VALUE` | 환경 변수. 여러 번 쓸 수 있다. `-e KEY`처럼 이름만 쓰면 현재 셸의 값을 전달한다 |
+| `-w` | 컨테이너 안의 작업 디렉터리. 절대 경로여야 하고, 없으면 만들어진다 |
+| `--entrypoint` | 이미지의 Entrypoint 대신 실행할 명령. 인자는 명령어 자리에 쓴다 |
 | `--rootfs` | rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
 | `-t` | 가상 터미널(TTY) 할당. [알려진 한계](#알려진-한계) 참고 |
 | `-h` | 도움말 출력 |
@@ -254,6 +257,9 @@ gocker run [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]
 | `-i` | 표준 입력을 컨테이너에 연결한다. `-d`에서는 무시된다 |
 | `-it` | `-i -t`와 같다 |
 | `--hostname` | 컨테이너 호스트명 (기본값: `gocker`) |
+| `-e KEY=VALUE` | 환경 변수. 여러 번 쓸 수 있다. `-e KEY`처럼 이름만 쓰면 현재 셸의 값을 전달한다 |
+| `-w` | 컨테이너 안의 작업 디렉터리. 절대 경로여야 하고, 없으면 만들어진다 |
+| `--entrypoint` | 이미지의 Entrypoint 대신 실행할 명령. 인자는 명령어 자리에 쓴다 |
 | `--rootfs` | rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
 | `-h` | 도움말 출력 |
 
@@ -273,6 +279,10 @@ gocker run -d --name my-box alpine sleep 300
 
 ```bash
 echo hello | gocker run -i --rm alpine cat
+```
+
+```bash
+gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 ```
 
 ### 실행 방식별 동작
@@ -299,7 +309,7 @@ echo hello | gocker run -i --rm alpine cat
 
 포그라운드 `run` 중에 gocker가 SIGINT나 SIGTERM을 받으면 컨테이너를 중지한다.
 
-1. 컨테이너에 SIGTERM을 보낸다.
+1. 컨테이너에 종료 신호(기본 SIGTERM)를 보낸다.
 2. 2초 안에 끝나지 않으면 SIGKILL을 보낸다.
 3. 컨테이너의 종료 코드로 끝난다.
 
@@ -331,7 +341,7 @@ gocker stop [OPTIONS] CONTAINER [CONTAINER...]
 
 | 옵션 | 설명 |
 |---|---|
-| `-t` | SIGTERM 뒤 종료를 기다리는 시간 (초, 기본값: `10`). 1 이상이어야 한다 |
+| `-t` | 종료 신호 뒤 종료를 기다리는 시간 (초, 기본값: `10`). 1 이상이어야 한다 |
 | `-h` | 도움말 출력 |
 
 ### Examples
@@ -351,7 +361,7 @@ gocker stop my-box my-other-box
 ### 동작 방식
 
 1. 컨테이너가 이미 끝났으면 신호를 보내지 않고 레코드만 `STOPPED`로 맞춘다.
-2. SIGTERM을 보낸다.
+2. 종료 신호를 보낸다. 기본은 SIGTERM이고, 이미지가 `StopSignal`을 지정했으면 그 신호다.
 3. `-t` 시간 동안 종료를 기다린다.
 4. 끝나지 않으면 SIGKILL을 보내고, 실제로 끝났는지 확인한다.
 5. 종료를 확인하면 레코드를 `STOPPED`로 바꾼다.
@@ -665,6 +675,7 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 | `-ti`, `-aq` 같은 묶은 플래그 | 지원하지 않는다 |
 | rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 컨테이너 프로세스가 root로 실행되고 user namespace와 seccomp가 없다 |
 | `exec` | containerd 컨테이너만 대상이다 |
+| 환경 변수(`-e`) | `config.json`에 평문으로 저장된다. 파일은 root만 읽을 수 있지만, 비밀번호를 넘길 때는 주의해야 한다 |
 | `pull` | 공개 이미지만 받을 수 있다. 로그인이 필요한 이미지, HTTP나 자체 서명 인증서를 쓰는 레지스트리는 지원하지 않는다 |
 | 내려받은 이미지 | 아직 `create`와 `run`에 쓸 수 없다 |
 
