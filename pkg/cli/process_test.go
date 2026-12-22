@@ -19,7 +19,7 @@ func TestDispatcher_ProcessFlags(t *testing.T) {
 	flags := []string{"-e", "A=1", "-e", "A=2", "-e", "B=x,y=z", "-e", "GOCKER_TEST_HOST_VAR", "-e", "GOCKER_TEST_UNSET", "-w", "/srv", "--entrypoint", "/bin/echo", "alpine", "hi"}
 
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 	for _, cmd := range []string{"create", "run"} {
 		if err := d.Execute(context.Background(), append([]string{cmd}, flags...)); err != nil {
 			t.Fatalf("%s: %v", cmd, err)
@@ -39,7 +39,7 @@ func TestDispatcher_ProcessFlags(t *testing.T) {
 	}
 }
 
-func TestDispatcher_DefaultCommandForArchive(t *testing.T) {
+func TestDispatcher_DefaultCommand(t *testing.T) {
 	cases := []struct {
 		args []string
 		want []string
@@ -50,7 +50,7 @@ func TestDispatcher_DefaultCommandForArchive(t *testing.T) {
 	}
 	for _, c := range cases {
 		rt := &mockRuntime{}
-		if err := NewDispatcher(rt, nil, nil).Execute(context.Background(), c.args); err != nil {
+		if err := NewDispatcher(rt, localImages(), nil).Execute(context.Background(), c.args); err != nil {
 			t.Fatalf("%v: %v", c.args, err)
 		}
 		if got := rt.createdOpts[0].Command; !slices.Equal(got, c.want) {
@@ -67,7 +67,7 @@ func TestDispatcher_RejectsInvalidProcessFlags(t *testing.T) {
 		{"create", "--entrypoint", "", "alpine"}, // 실행할 명령이 남지 않는다
 	} {
 		rt := &mockRuntime{}
-		if err := NewDispatcher(rt, nil, nil).Execute(context.Background(), args); err == nil {
+		if err := NewDispatcher(rt, localImages(), nil).Execute(context.Background(), args); err == nil {
 			t.Errorf("%v should fail", args)
 		}
 		if len(rt.createdOpts)+len(rt.runOpts) != 0 {

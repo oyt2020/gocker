@@ -1,3 +1,4 @@
+// Package image 레지스트리에서 받은 이미지를 저장하고, 이미지와 사용자 입력에서 컨테이너의 rootfs와 실행할 프로세스를 정한다.
 package image
 
 import (
@@ -25,6 +26,8 @@ const minIDPrefix = 4
 type Manager interface {
 	// Pull : 레지스트리에서 이미지를 받아 로컬 저장소에 넣는다. 이미 있는 레이어는 다시 받지 않는다.
 	Pull(ctx context.Context, name string, opts PullOptions) (PullResult, error)
+	// Get : 이름 또는 이미지 ID(앞부분)로 저장된 이미지를 찾는다. 없으면 ErrNotFound.
+	Get(target string) (Image, error)
 	// List : 저장된 이미지를 이름순으로 반환한다
 	List() ([]Image, error)
 	// Remove : 이름 또는 이미지 ID(앞부분)로 이미지를 지운다. 다른 이미지가 함께 쓰는 레이어는 남긴다.
@@ -39,6 +42,8 @@ type Image struct {
 	Config   ocispec.Image
 	Layers   []ocispec.Descriptor // 아래층부터
 	Size     int64                // 내려받은(압축된) 크기
+
+	store *Store // 레이어가 있는 저장소 (Unpack)
 }
 
 // Platform : 이미지의 플랫폼
@@ -100,6 +105,7 @@ func (m *manager) load(entry ocispec.Descriptor) (Image, error) {
 		ID:       manifest.Config.Digest,
 		Layers:   manifest.Layers,
 		Size:     manifest.Config.Size,
+		store:    m.store,
 	}
 	if err := json.Unmarshal(data, &img.Config); err != nil {
 		return Image{}, fmt.Errorf("unmarshal image config: %w", err)
@@ -111,52 +117,56 @@ func (m *manager) load(entry ocispec.Descriptor) (Image, error) {
 }
 
 func (m *manager) Remove(target string) (RemoveResult, error) {
-	name, err := m.resolveLocal(target)
+	img, err := m.Get(target)
 	if err != nil {
 		return RemoveResult{}, err
 	}
-	if err := m.store.Untag(name); err != nil {
+	if err := m.store.Untag(img.Name); err != nil {
 		return RemoveResult{}, err
 	}
 	freed, err := m.store.Prune()
 	if err != nil {
-		return RemoveResult{}, fmt.Errorf("image %s was removed, but its layers were not: %w", name, err)
+		return RemoveResult{}, fmt.Errorf("image %s was removed, but its layers were not: %w", img.Name, err)
 	}
-	return RemoveResult{Name: name, Freed: freed}, nil
+	return RemoveResult{Name: img.Name, Freed: freed}, nil
 }
 
-// resolveLocal : 이름 또는 이미지 ID의 앞부분으로 저장된 이미지의 전체 이름을 찾는다. 이름을 먼저 본다.
-func (m *manager) resolveLocal(target string) (string, error) {
+// Get : 이름을 먼저 보고, 없으면 이미지 ID로 찾는다
+func (m *manager) Get(target string) (Image, error) {
 	images, err := m.List()
 	if err != nil {
-		return "", err
+		return Image{}, err
 	}
 	ref, refErr := ParseReference(target)
 	if refErr == nil {
 		for _, img := range images {
 			if img.Name == ref.String() {
-				return img.Name, nil
+				return img, nil
 			}
 		}
 	}
 
 	prefix := strings.TrimPrefix(target, "sha256:")
-	var names []string
+	var matches []Image
 	if len(prefix) >= minIDPrefix {
 		for _, img := range images {
 			if strings.HasPrefix(img.ID.Encoded(), prefix) {
-				names = append(names, img.Name)
+				matches = append(matches, img)
 			}
 		}
 	}
 	switch {
-	case len(names) == 1:
-		return names[0], nil
-	case len(names) > 1:
-		return "", fmt.Errorf("image ID %q matches several names, use one of them instead: %s", target, strings.Join(names, ", "))
+	case len(matches) == 1:
+		return matches[0], nil
+	case len(matches) > 1:
+		var names []string
+		for _, img := range matches {
+			names = append(names, img.Name)
+		}
+		return Image{}, fmt.Errorf("image ID %q matches several names, use one of them instead: %s", target, strings.Join(names, ", "))
 	case refErr != nil:
-		return "", refErr
+		return Image{}, refErr
 	default:
-		return "", fmt.Errorf("%s: %w", ref, ErrNotFound)
+		return Image{}, fmt.Errorf("%s: %w", ref, ErrNotFound)
 	}
 }

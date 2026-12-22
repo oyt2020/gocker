@@ -75,7 +75,7 @@ func (d *Dispatcher) printUsage() {
 	fmt.Println("Usage: gocker [COMMAND] [OPTIONS] [ARG...]")
 	fmt.Println("\n경량 OCI 컨테이너 엔진 Gocker")
 	fmt.Println("\n컨테이너 라이프사이클 관리 (Phase 2 OCI / runc 기반):")
-	fmt.Println("  create      RootFS 아카이브로부터 새 OCI 컨테이너 생성")
+	fmt.Println("  create      이미지로 새 OCI 컨테이너 생성")
 	fmt.Println("  start       중지된 컨테이너 시작")
 	fmt.Println("  run         새 컨테이너에서 명령어 실행")
 	fmt.Println("  stop        실행 중인 하나 이상의 컨테이너 중지")

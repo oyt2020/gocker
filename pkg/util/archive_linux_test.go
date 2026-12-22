@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
+	"github.com/opencontainers/go-digest"
 )
 
 // tarEntry : 테스트 레이어에 넣을 tar 항목
@@ -68,7 +69,7 @@ func applyLayers(t *testing.T, layers ...[]byte) string {
 	t.Helper()
 	root := t.TempDir()
 	for i, l := range layers {
-		if err := ApplyLayer(context.Background(), bytes.NewReader(l), root); err != nil {
+		if err := ApplyLayer(context.Background(), bytes.NewReader(l), root, ""); err != nil {
 			t.Fatalf("apply layer %d: %v", i, err)
 		}
 	}
@@ -235,7 +236,7 @@ func TestApplyLayer_StaysInsideRoot(t *testing.T) {
 			}
 
 			// 거부하든 rootfs 안으로 가두든 상관없다. 밖이 그대로인지만 확인한다.
-			err := ApplyLayer(context.Background(), bytes.NewReader(buildLayer(t, compression.Gzip, c.entries(outside)...)), root)
+			err := ApplyLayer(context.Background(), bytes.NewReader(buildLayer(t, compression.Gzip, c.entries(outside)...)), root, "")
 			t.Logf("apply result: %v", err)
 
 			assertContent(t, secret, "original")
@@ -303,7 +304,7 @@ func TestApplyLayer_CorruptedChecksum(t *testing.T) {
 	layer := buildLayer(t, compression.Gzip, tarFile("hello", 0644, "hi"))
 	layer[len(layer)-8] ^= 0xff // gzip 트레일러: CRC32(4바이트) + 크기(4바이트)
 
-	if err := ApplyLayer(context.Background(), bytes.NewReader(layer), t.TempDir()); err == nil {
+	if err := ApplyLayer(context.Background(), bytes.NewReader(layer), t.TempDir(), ""); err == nil {
 		t.Fatal("expected an error for a corrupted gzip checksum")
 	}
 }
@@ -312,8 +313,25 @@ func TestApplyLayer_Canceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := ApplyLayer(ctx, bytes.NewReader(buildLayer(t, compression.Gzip, tarFile("hello", 0644, "hi"))), t.TempDir())
+	err := ApplyLayer(ctx, bytes.NewReader(buildLayer(t, compression.Gzip, tarFile("hello", 0644, "hi"))), t.TempDir(), "")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
+	}
+}
+
+// diff ID는 압축을 푼 내용의 digest이므로 압축 방식이 달라도 같아야 한다
+func TestApplyLayer_VerifiesDiffID(t *testing.T) {
+	entry := tarFile("hello", 0644, "hi")
+	diffID := digest.FromBytes(buildLayer(t, compression.Uncompressed, entry))
+
+	for _, comp := range []compression.Compression{compression.Uncompressed, compression.Gzip, compression.Zstd} {
+		if err := ApplyLayer(context.Background(), bytes.NewReader(buildLayer(t, comp, entry)), t.TempDir(), diffID); err != nil {
+			t.Errorf("compression %v: %v", comp, err)
+		}
+	}
+	for _, wrong := range []digest.Digest{digest.FromString("other"), "sha256:short", "latest"} {
+		if err := ApplyLayer(context.Background(), bytes.NewReader(buildLayer(t, compression.Gzip, entry)), t.TempDir(), wrong); err == nil {
+			t.Errorf("diff ID %q should be rejected", wrong)
+		}
 	}
 }

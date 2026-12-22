@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/oyt2020/gocker/pkg/image"
 	"github.com/oyt2020/gocker/pkg/runtime"
 	"golang.org/x/term"
 )
@@ -20,18 +19,18 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	tty := runCmd.Bool("t", false, "가상 터미널(TTY) 할당")
 	interactive := runCmd.Bool("i", false, "표준 입력(stdin)을 컨테이너에 연결 (-d에서는 무시됨)")
 	it := runCmd.Bool("it", false, "대화형 가상 터미널 할당 (-i -t)")
-	rootfs := runCmd.String("rootfs", "", "RootFS 아카이브 파일 경로 (기본값: "+image.DefaultRootFS+")")
+	rootfs := runCmd.String("rootfs", "", "이미지 대신 사용할 로컬 RootFS 아카이브 `경로`")
 	hostname := runCmd.String("hostname", "", "컨테이너 호스트명 지정")
 	process := addProcessFlags(runCmd)
 
 	runCmd.Usage = func() {
-		fmt.Println("Usage: gocker run [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]")
-		fmt.Println("\n새 컨테이너를 생성하고 시작합니다.")
+		fmt.Println("Usage: gocker run [OPTIONS] IMAGE [COMMAND] [ARG...]")
+		fmt.Println("\n이미지로 새 컨테이너를 생성하고 시작합니다. 로컬에 없는 이미지는 자동으로 다운로드합니다.")
 		fmt.Println("\nOptions:")
 		runCmd.PrintDefaults()
 		fmt.Println("\nExamples:")
 		fmt.Println("  # 컨테이너 백그라운드 실행")
-		fmt.Println("  gocker run -d --name my-box alpine")
+		fmt.Println("  gocker run -d --name web nginx")
 		fmt.Println("\n  # 대화형 쉘 실행")
 		fmt.Println("  gocker run -it alpine sh")
 		fmt.Println("\n  # 일회성 명령어 실행 후 자동 삭제")
@@ -56,22 +55,26 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 		return fmt.Errorf("-d와 --rm은 함께 사용할 수 없습니다 (백그라운드 컨테이너는 종료 후 'gocker rm'으로 삭제하세요)")
 	}
 
-	rootfsPath, cmdArgs := image.ResolveArgs(*rootfs, runCmd.Args())
-	proc, err := process.resolve(image.ArchiveConfig(), cmdArgs)
+	src, err := d.resolveSource(ctx, *rootfs, runCmd.Args())
+	if err != nil {
+		return err
+	}
+	proc, err := process.resolve(src.config, src.command)
 	if err != nil {
 		return err
 	}
 
 	opts := runtime.RunOptions{
 		CreateOptions: runtime.CreateOptions{
-			Name:          *name,
-			RootfsTarPath: rootfsPath,
-			Command:       proc.Args,
-			Env:           proc.Env,
-			WorkingDir:    proc.WorkingDir,
-			StopSignal:    proc.StopSignal,
-			Terminal:      *tty,
-			Hostname:      *hostname,
+			Name:       *name,
+			Image:      src.name,
+			RootFS:     src.rootfs,
+			Command:    proc.Args,
+			Env:        proc.Env,
+			WorkingDir: proc.WorkingDir,
+			StopSignal: proc.StopSignal,
+			Terminal:   *tty,
+			Hostname:   *hostname,
 		},
 		Detach: *detach,
 		Remove: *rm,

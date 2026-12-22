@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/containerd/platforms"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -48,23 +50,29 @@ func (d *Dispatcher) handlePull(ctx context.Context, args []string) error {
 		return fmt.Errorf("이미지는 동시에 하나만 다운로드할 수 있습니다.\n도움말 'gocker pull -h' 확인")
 	}
 
-	result, err := d.images.Pull(ctx, remainArgs[0], image.PullOptions{
-		Platform: *platform,
+	_, err := d.pullImage(ctx, remainArgs[0], *platform, os.Stdout)
+	return err
+}
+
+// pullImage : 이미지를 내려받으며 진행 상황과 결과를 w에 출력한다
+func (d *Dispatcher) pullImage(ctx context.Context, name, platform string, w io.Writer) (image.Image, error) {
+	result, err := d.images.Pull(ctx, name, image.PullOptions{
+		Platform: platform,
 		OnLayer: func(layer ocispec.Descriptor, status image.LayerStatus) {
-			fmt.Printf("%s: %s\n", shortDigest(layer.Digest), layerStatusText(layer, status))
+			fmt.Fprintf(w, "%s: %s\n", shortDigest(layer.Digest), layerStatusText(layer, status))
 		},
 	})
 	if err != nil {
-		return pullError(remainArgs[0], err)
+		return image.Image{}, pullError(name, err)
 	}
 
-	fmt.Printf("Digest: %s\n", result.Image.Manifest.Digest)
-	if result.Updated {
-		fmt.Printf("%s (%s) 다운로드 완료\n", result.Image.Name, platforms.Format(result.Image.Platform()))
-	} else {
-		fmt.Printf("%s (%s) 이미 최신입니다\n", result.Image.Name, platforms.Format(result.Image.Platform()))
+	summary := "다운로드 완료"
+	if !result.Updated {
+		summary = "이미 최신입니다"
 	}
-	return nil
+	fmt.Fprintf(w, "Digest: %s\n", result.Image.Manifest.Digest)
+	fmt.Fprintf(w, "%s (%s) %s\n", result.Image.Name, platforms.Format(result.Image.Platform()), summary)
+	return result.Image, nil
 }
 
 func layerStatusText(layer ocispec.Descriptor, status image.LayerStatus) string {

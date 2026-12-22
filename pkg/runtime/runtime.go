@@ -21,17 +21,21 @@ import (
 // ErrNameInUse 같은 이름을 가진 컨테이너가 이미 존재한다 (이름은 컨테이너 사이에서 유일해야 한다)
 var ErrNameInUse = errors.New("container name already in use")
 
+// RootFSSource 컨테이너의 루트 파일 시스템을 만드는 방법 (CLI가 bundle 패키지를 직접 알지 않도록 별칭으로 내보낸다)
+type RootFSSource = bundle.RootFSSource
+
 // CreateOptions Create 옵션
 type CreateOptions struct {
-	ID            string // 비어 있으면 런타임이 생성한다
-	Name          string // 비어 있지 않으면 다른 컨테이너와 겹칠 수 없다 (ErrNameInUse)
-	RootfsTarPath string
-	Command       []string // 이미지의 Entrypoint까지 합친 전체 명령
-	Env           []string // 비어 있는 기본 변수(PATH, TERM)는 런타임이 채운다
-	WorkingDir    string   // 비어 있으면 /. 없는 디렉터리면 runc가 만든다
-	StopSignal    string   // 중지할 때 먼저 보낼 신호. 비어 있으면 SIGTERM
-	Terminal      bool
-	Hostname      string
+	ID         string       // 비어 있으면 런타임이 생성한다
+	Name       string       // 비어 있지 않으면 다른 컨테이너와 겹칠 수 없다 (ErrNameInUse)
+	Image      string       // 레코드에 남길 이미지 이름 (로컬 아카이브면 그 경로)
+	RootFS     RootFSSource // 루트 파일 시스템을 만드는 방법
+	Command    []string     // 이미지의 Entrypoint까지 합친 전체 명령
+	Env        []string     // 비어 있는 기본 변수(PATH, TERM)는 런타임이 채운다
+	WorkingDir string       // 비어 있으면 /. 없는 디렉터리면 runc가 만든다
+	StopSignal string       // 중지할 때 먼저 보낼 신호. 비어 있으면 SIGTERM
+	Terminal   bool
+	Hostname   string
 	// Stdout / Stderr 컨테이너 출력 대상. nil이면 non-terminal 모드에서는 container.log로 기록된다.
 	// runc 자식 프로세스에 직접 연결되므로 *os.File을 권장한다 (파이프 복사 고루틴 / FD 상속 데드락 방지).
 	Stdout io.Writer
@@ -111,7 +115,7 @@ func newMetadata(id string, opts CreateOptions, bundlePath string) *ContainerMet
 		ID:         id,
 		Name:       opts.Name,
 		CreatedAt:  time.Now().UTC(),
-		Image:      opts.RootfsTarPath,
+		Image:      opts.Image,
 		Command:    opts.Command,
 		BundlePath: bundlePath,
 		State:      StateCreated,
@@ -183,8 +187,8 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 		return r.store.Delete(id)
 	})
 
-	// 2. 번들 디렉터리 생성 및 rootfs.tar.gz 압축 해제
-	b, err := r.bundleMgr.Create(ctx, id, opts.RootfsTarPath)
+	// 2. 번들 디렉터리 생성 및 rootfs 해제
+	b, err := r.bundleMgr.Create(ctx, id, opts.RootFS)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create bundle: %w", err)
 	}

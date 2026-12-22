@@ -8,7 +8,6 @@ import (
 	"time"
 
 	ctd "github.com/oyt2020/gocker/pkg/containerd"
-	"github.com/oyt2020/gocker/pkg/image"
 	"github.com/oyt2020/gocker/pkg/runtime"
 )
 
@@ -102,7 +101,7 @@ func (m *mockRuntime) Get(ctx context.Context, id string) (*runtime.ContainerMet
 
 func TestDispatcher_UnknownAndHelp(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 
 	// Empty args
 	if err := d.Execute(context.Background(), []string{}); err != nil {
@@ -133,7 +132,7 @@ func TestDispatcher_PsAndLifecycle(t *testing.T) {
 			},
 		},
 	}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 
 	// gocker ps
 	if err := d.Execute(context.Background(), []string{"ps"}); err != nil {
@@ -173,7 +172,7 @@ func TestDispatcher_PsAndLifecycle(t *testing.T) {
 // CLI는 컨테이너 참조를 해석하지 않는다: 여러 대상을 순서대로 넘기고, 런타임 에러가 나면 거기서 멈춘다
 func TestDispatcher_PassesTargetsThroughAndStopsOnError(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 
 	if err := d.Execute(context.Background(), []string{"rm", "-f", "c8a1", "box-2", "../etc"}); err != nil {
 		t.Fatalf("rm failed: %v", err)
@@ -194,7 +193,7 @@ func TestDispatcher_PassesTargetsThroughAndStopsOnError(t *testing.T) {
 
 func TestDispatcher_CreateDelegatesIDAndImage(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 
 	if err := d.Execute(context.Background(), []string{"create", "--name", "box", "alpine", "echo", "hi"}); err != nil {
 		t.Fatalf("create failed: %v", err)
@@ -206,8 +205,8 @@ func TestDispatcher_CreateDelegatesIDAndImage(t *testing.T) {
 	if opts.ID != "" {
 		t.Fatalf("CLI must not generate container ID, got %q", opts.ID)
 	}
-	if opts.RootfsTarPath != image.DefaultRootFS {
-		t.Fatalf("expected rootfs %q, got %q", image.DefaultRootFS, opts.RootfsTarPath)
+	if opts.Image != "alpine" || opts.RootFS == nil {
+		t.Fatalf("image %q, rootfs %v: want the local alpine image", opts.Image, opts.RootFS)
 	}
 	if len(opts.Command) != 2 || opts.Command[0] != "echo" || opts.Command[1] != "hi" {
 		t.Fatalf("unexpected command %v", opts.Command)
@@ -216,7 +215,7 @@ func TestDispatcher_CreateDelegatesIDAndImage(t *testing.T) {
 
 func TestDispatcher_RunStdioPolicy(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 
 	// detach: 출력 대상을 지정하지 않아야 한다 (런타임이 container.log로 기록)
 	if err := d.Execute(context.Background(), []string{"run", "-d", "alpine", "sleep", "1"}); err != nil {
@@ -249,7 +248,7 @@ func TestDispatcher_RunStdioPolicy(t *testing.T) {
 // -i: TTY가 없어도 표준 입력을 컨테이너에 연결한다. detach에서는 연결하지 않는다.
 func TestDispatcher_RunInteractiveStdin(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 	ctx := context.Background()
 
 	if err := d.Execute(ctx, []string{"run", "-i", "--rm", "alpine", "cat"}); err != nil {
@@ -277,7 +276,7 @@ func TestDispatcher_RunInteractiveStdin(t *testing.T) {
 // -d --rm: 시작 직후 삭제되는 컨테이너를 만들지 않도록 런타임을 호출하기 전에 거부한다
 func TestDispatcher_RunRejectsDetachWithRm(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil, nil)
+	d := NewDispatcher(rt, localImages(), nil)
 
 	if err := d.Execute(context.Background(), []string{"run", "-d", "--rm", "alpine", "sleep", "1"}); err == nil {
 		t.Fatalf("expected error for run -d --rm")

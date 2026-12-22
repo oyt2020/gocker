@@ -38,6 +38,15 @@ func (m *mockImages) Pull(_ context.Context, name string, opts image.PullOptions
 
 func (m *mockImages) List() ([]image.Image, error) { return m.images, nil }
 
+func (m *mockImages) Get(target string) (image.Image, error) {
+	for _, img := range m.images {
+		if img.Name == target {
+			return img, nil
+		}
+	}
+	return image.Image{}, fmt.Errorf("%s: %w", target, image.ErrNotFound)
+}
+
 func (m *mockImages) Remove(target string) (image.RemoveResult, error) {
 	m.removed = append(m.removed, target)
 	return image.RemoveResult{Name: target, Freed: 1024}, nil

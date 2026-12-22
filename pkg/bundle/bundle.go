@@ -20,9 +20,15 @@ type Bundle struct {
 	RuncLogPath string // runc.log 경로
 }
 
+// RootFSSource 컨테이너의 루트 파일 시스템을 만드는 방법 (로컬 아카이브, 이미지 등)
+type RootFSSource interface {
+	// Unpack : 빈 디렉터리 dir에 루트 파일 시스템을 푼다. 실패했을 때 dir을 치우는 것은 호출자의 책임이다.
+	Unpack(ctx context.Context, dir string) error
+}
+
 // BundleManager : Bundle 디렉터리 관리 인터페이스
 type BundleManager interface {
-	Create(ctx context.Context, id string, rootfsTarPath string) (*Bundle, error)
+	Create(ctx context.Context, id string, rootfs RootFSSource) (*Bundle, error)
 	Delete(id string) error
 	Exists(id string) bool
 	Get(id string) (*Bundle, error)
@@ -71,8 +77,9 @@ func (m *bundleManager) openContainersRoot(createIfMissing bool) (*os.Root, erro
 	return os.OpenRoot(cDir)
 }
 
-// Create : bundle 디렉터리 생성 및 RootFS 압축 해제 및 적용 (ctx가 취소되면 해제를 멈추고 만든 디렉터리를 지운다)
-func (m *bundleManager) Create(ctx context.Context, id string, rootfsTarPath string) (*Bundle, error) {
+// Create : bundle 디렉터리를 만들고 RootFS를 푼다. 실패하거나 ctx가 취소되면 만든 디렉터리를 지운다.
+// rootfs가 nil이면 빈 rootfs 디렉터리만 만든다.
+func (m *bundleManager) Create(ctx context.Context, id string, rootfs RootFSSource) (*Bundle, error) {
 	b, err := m.bundleFor(id)
 	if err != nil {
 		return nil, err
@@ -92,10 +99,10 @@ func (m *bundleManager) Create(ctx context.Context, id string, rootfsTarPath str
 		return nil, fmt.Errorf("create bundle rootfs dir: %w", err)
 	}
 
-	if rootfsTarPath != "" {
-		if err := util.ExtractArchive(ctx, rootfsTarPath, b.RootFS); err != nil {
+	if rootfs != nil {
+		if err := rootfs.Unpack(ctx, b.RootFS); err != nil {
 			_ = root.RemoveAll(id) // 실패 시 root 핸들을 통해 안전하게 롤백
-			return nil, fmt.Errorf("unpack rootfs archive: %w", err)
+			return nil, fmt.Errorf("unpack rootfs: %w", err)
 		}
 	}
 
