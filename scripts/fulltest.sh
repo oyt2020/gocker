@@ -25,6 +25,7 @@ nameof(){ $G ps -a | awk -v id="$1" '$1==id{print $2}'; }
 idof()  { $G ps -a | awk -v n="$1" '$2==n{print $1}'; }                # 이름 → ID
 count() { $G ps -a -q | wc -l; }
 clog()  { cat "$ROOT/containers/$1/container.log"; }
+tlog()  { clog "$1" | tr -d '\r'; }                                      # 터미널 출력은 줄 끝이 CRLF다
 shimof(){ pgrep -f "^gocker shim $1\$"; }                              # 컨테이너를 맡은 shim의 PID
 nshim() { pgrep -xc gocker-shim; }                                       # shim 수
 waitec(){ for _ in $(seq 100); do [ "$(ec "$1")" != none ] && return; sleep 0.05; done; echo "no exit code after 5s"; return 1; }  # 종료 코드가 기록될 때까지
@@ -37,7 +38,7 @@ stop43(){ # SIGTERM을 받으면 43으로 끝나는 컨테이너를 stop하고, 
 hup43(){ # 포그라운드 run의 프로세스 그룹에 SIGHUP을 연달아 보낸다 (sudo와 셸이 창이 닫힐 때 하는 일)
   local n=r-hup-$BASHPID p rc
   setsid $G run --rm --name "$n" alpine sh -c 'trap "exit 43" TERM; echo READY; while :; do sleep 0.05; done' >"$OUT/$n.out" 2>&1 & p=$!
-  until grep -q READY "$OUT/$n.out"; do sleep 0.02; done
+  until grep -q READY "$OUT/$n.out" && [ "$(st "$(idof "$n")")" = RUNNING ]; do sleep 0.02; done   # runc start까지 끝난 뒤에 보낸다
   kill -HUP -- -$p; for d in 0.001 0.003 0.01 0.03 0.1; do sleep $d; kill -HUP -- -$p 2>/dev/null; done
   wait $p; rc=$?; eq "$rc" 43 && eq "$(idof "$n")" "" || { cat "$OUT/$n.out"; return 1; }
 }
@@ -55,6 +56,17 @@ closetty(){ # closetty <이름> <gocker run 인자...> : 터미널에서 실행�
   sleep 0.3; kill -KILL $p                                               # 컨테이너 안의 셸이 trap을 설치할 시간을 준 뒤 닫는다
 }
 waitfg(){ for _ in $(seq 100); do pgrep -f "gocker run --name $1 " >/dev/null || return 0; sleep 0.05; done; echo "gocker still running"; return 1; }
+ttylog(){ # 종료 코드가 보이자마자 로그를 읽어도 마지막 출력까지 들어 있어야 한다
+  local id; id=$($G run -d -t alpine seq 1 20000) || return 1
+  until [ "$(ec "$id")" != none ]; do :; done
+  eq "$(tlog "$id" | tail -n 1)" 20000
+}
+rmtty() { local id; id=$($G run -d -t alpine sh) && $G rm -f "$id" >/dev/null && gone "$id"; }
+fulldisk(){ # 로그를 쓸 디스크가 가득 찬 상황. 호출하는 쪽이 만든 마운트 네임스페이스 안에서만 작은 디스크로 바꾼다
+  mount -t tmpfs -o size=16m tmpfs "$ROOT/containers" || return 1
+  local id; id=$($G run -d -t alpine sh -c 'dd if=/dev/zero bs=4k count=5000 2>/dev/null; exit 9') || return 1
+  waitec "$id" && df "$ROOT/containers" | tail -n 1 && eq "$(ec "$id")" 9 && $G rm "$id"
+}
 gone()  {
   [ ! -e "$ROOT/state/$1.json" ] || { echo "record remains"; return 1; }
   [ ! -e "$ROOT/state/$1.lock" ] || { echo "lock file remains"; return 1; }
@@ -286,6 +298,8 @@ SNAP=$(snap)
 t R56 $S "터미널 창이 닫혀도 --rm 이 동작 (TTY 없음, -it)"  0 '' 'closetty r-hup2 --rm alpine sleep 300 & closetty r-hup3 -it --rm alpine sh & wait; waitfg r-hup2 && waitfg r-hup3 && eq "$(snap)" "$SNAP"'
 t R57 $S "SIGHUP이 연달아 와도 정리를 마침 (20번)"       0 '' 'par 20 hup43'
 t R58 $S "nohup 으로 실행하면 SIGHUP에 멈추지 않음"      0 '^done$' 'nohup $G run --rm --name r-nohup alpine sh -c "sleep 1.5; echo done" & p=$!; sleep 0.8; kill -HUP $p; wait $p'
+t R59 $S "-t: 출력을 받는 쪽이 느려도 끝까지 전달"      0 '^13500$' '$G run -t --rm alpine seq 1 13500 | (sleep 1.5; cat) | tr -d "\r" | tail -n 1'
+t R60 $S "-t: 터미널을 모두 닫았다가 다시 열어도 출력 전달" 0 '^20000$' '$G run -t --rm alpine sh -c "exec <&- >&- 2>&-; sleep 0.5; seq 1 20000 >/dev/console" | tr -d "\r" | tail -n 1'
 # 포그라운드 컨테이너를 밖에서 stop → 포그라운드 gocker는 128+SIGKILL=137로 종료
 $G run --name r-fg alpine sleep 300 >"$OUT/R39.bg" 2>&1 </dev/null &
 FG_JOB=$!
@@ -426,6 +440,25 @@ t H18 $S "생성 도중 SIGINT → 곧바로 실패하고 흔적 없음"  0 '' '
 t H19 $S "생성 도중 gocker가 강제로 죽으면 rm으로 정리할 수 있는 레코드만 남음" 0 '' 'PATH=$OUT/slowbin:$PATH timeout -s KILL 1 $G create --name h-kill alpine sleep 300; sleep 2; id=$(idof h-kill) && ! shimof $id && ! runc state $id 2>/dev/null && $G rm $id && gone $id && eq "$(snap)" "$SNAP"'
 clean
 t H20 $S "남은 shim 없음"                                0 '' 'eq "$(nshim)" 0'
+
+############################################################ 백그라운드 컨테이너의 가상 터미널 (shim이 유지하고 출력을 container.log로 옮긴다)
+S=터미널
+t V01 $S "run -d -t: 표준 입출력이 모두 터미널, 출력과 종료 코드 기록" 0 '' 'id=$($G run -d -t alpine sh -c "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo IS_TTY; exit 5") && waitec $id && eq "$(tlog $id)" IS_TTY && eq "$(ec $id)" 5'
+t V02 $S "create -t 후 시간이 지나서 start"              0 '' 'id=$($G create -t alpine sh -c "echo late; exit 6") && sleep 1.5 && $G start $id && waitec $id && eq "$(tlog $id)" late && eq "$(ec $id)" 6'
+t V03 $S "입력을 기다리는 셸이 계속 실행되고, stop 하면 종료 코드 기록" 0 '' 'id=$($G run -d -t alpine sh) && sleep 1 && eq "$(obs $id)" RUNNING && $G stop -t 1 $id && eq "$(ec $id)" 137 && ! shimof $id'
+t V04 $S "큰 출력에도 멈추지 않고 모두 기록 (20만 줄)"   0 '' 'id=$($G run -d -t alpine seq 1 200000) && waitec $id && tlog $id | cmp - <(seq 1 200000)'
+t V05 $S "종료 코드가 보이면 로그도 완성되어 있음 (20번, 4개씩 동시에)" 0 '' 'par 20 ttylog'
+t V06 $S "터미널을 모두 닫았다가 다시 열어도 멈추지 않음" 0 '' 'id=$($G run -d -t alpine sh -c "exec <&- >&- 2>&-; sleep 0.5; seq 1 20000 >/dev/console; exit 5") && waitec $id && eq "$(ec $id)" 5 && tlog $id | cmp - <(seq 1 20000)'
+t V07 $S "stop: 컨테이너가 스스로 정리하고 끝남"         0 'TRAP-TERM' 'id=$($G run -d -t alpine sh -c "$TRAPCMD") && sleep 0.5 && $G stop $id && eq "$(ec $id)" 43 && clog $id'
+t V08 $S "shim에 SIGTERM → 컨테이너가 정리하고 종료 코드 기록" 0 'TRAP-TERM' 'id=$($G run -d -t alpine sh -c "$TRAPCMD") && sleep 0.5 && kill -TERM $(shimof $id) && waitec $id && eq "$(ec $id)" 43 && clog $id'
+t V09 $S "rm -f 가 반환하면 흔적 없음 (20번, 4개씩 동시에)" 0 '' 'par 20 rmtty'
+t V10 $S "시작하지 않은 create -t 컨테이너 rm"           0 '' 'id=$($G create -t alpine sh) && shimof $id && $G rm $id && gone $id'
+t V11 $S "shim이 연 터미널은 하나뿐이고 콘솔 소켓은 닫혀 있음" 0 '' 'id=$($G run -d -t alpine sleep 300) && fds=$(ls -l /proc/$(shimof $id)/fd) && echo "$fds" && eq "$(echo "$fds" | grep -c ptmx)" 1 && eq "$(echo "$fds" | grep -c socket:)" 0 && eq "$(ls /tmp/gocker-console-* 2>/dev/null | wc -l)" 0'
+t V12 $S "shim이 강제로 죽으면 터미널이 끊겨 셸은 끝남"  0 '' 'id=$($G run -d -t alpine sh) && sleep 0.5 && kill -KILL $(shimof $id) && sleep 0.5 && eq "$(obs $id)" STOPPED && eq "$(ec $id)" none && $G rm $id && gone $id'
+t V13 $S "shim이 강제로 죽어도 SIGHUP을 처리하지 않는 프로그램은 계속 실행, stop, rm 가능" 0 '' 'id=$($G run -d -t alpine sleep 300) && kill -KILL $(shimof $id) && sleep 0.5 && eq "$(obs $id)" RUNNING && $G stop -t 1 $id && eq "$(st $id)" STOPPED && $G rm $id && gone $id'
+t V14 $S "로그를 쓸 디스크가 가득 차도 컨테이너는 멈추지 않음" 0 '' 'unshare -m bash -c ". $H; fulldisk"'
+clean
+t V15 $S "남은 shim 없음"                                0 '' 'eq "$(nshim)" 0'
 
 ############################################################ 이미지 (레지스트리와 로컬 저장소. containerd를 쓰지 않는다)
 S=이미지

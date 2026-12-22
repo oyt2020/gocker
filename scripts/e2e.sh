@@ -277,6 +277,23 @@ expect_contains "shim이 강제로 죽어도 컨테이너는 running" "$XID" $GO
 run_case "shim이 없는 컨테이너 stop" $GOCKER stop -t 1 e2e-orphan
 expect_eq "shim이 없으면 종료 코드를 알 수 없음" - "$(exit_of e2e-orphan)"
 run_case "shim이 없는 컨테이너 rm" $GOCKER rm e2e-orphan
+
+# --- 12. 백그라운드 컨테이너의 가상 터미널: shim이 컨테이너가 끝날 때까지 유지하고, 출력을 container.log에 남긴다 ---
+run_case "run -d -t (셸)" $GOCKER run -d -t --name e2e-tty $ALPINE sh
+XID=$LAST_OUT
+sleep 1
+expect_contains "run -d -t 컨테이너가 계속 running" "$XID" $GOCKER ps -q
+run_case "run -d -t 컨테이너 stop" $GOCKER stop -t 1 e2e-tty
+expect_eq "run -d -t 컨테이너의 종료 코드 기록 (SIGKILL=137)" 137 "$(exit_of e2e-tty)"
+run_case "run -d -t 컨테이너 rm" $GOCKER rm e2e-tty
+
+run_case "create -t" $GOCKER create -t --name e2e-tty2 $ALPINE sh -c '[ -t 1 ] && echo IS-TTY; seq 1 50000; exit 6'
+XID=$LAST_OUT
+run_case "create -t 컨테이너 start" $GOCKER start e2e-tty2
+wait_exit e2e-tty2
+expect_eq "create -t 컨테이너의 종료 코드 기록" 6 "$(exit_of e2e-tty2)"
+expect_eq "터미널 출력이 container.log에 끝까지 남음" "IS-TTY 50000" "$(tr -d '\r' <"/var/lib/gocker/containers/$XID/container.log" | sed -n '1p;$p' | xargs)"
+run_case "create -t 컨테이너 rm" $GOCKER rm e2e-tty2
 expect_eq "남은 shim 없음" "" "$(pgrep -x gocker-shim)"
 
 # --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---
