@@ -58,7 +58,7 @@ func (d *Dispatcher) handlePs(ctx context.Context, args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 8, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "CONTAINER ID\tNAME\tSTATUS\tPID\tCREATED\tCOMMAND"); err != nil {
+	if _, err := fmt.Fprintln(tw, "CONTAINER ID\tNAME\tSTATUS\tPID\tEXIT CODE\tCREATED\tCOMMAND"); err != nil {
 		return err
 	}
 
@@ -78,6 +78,11 @@ func (d *Dispatcher) handlePs(ctx context.Context, args []string) error {
 			pidStr = fmt.Sprintf("%d", c.Pid)
 		}
 
+		exitStr := "-" // 아직 끝나지 않았거나, 종료 코드를 받을 프로세스가 먼저 죽었다
+		if c.ExitCode != nil {
+			exitStr = fmt.Sprintf("%d", *c.ExitCode)
+		}
+
 		createdStr := formatSince(time.Since(c.CreatedAt))
 		cmdStr := strings.Join(c.Command, " ")
 		if len(cmdStr) > 30 {
@@ -87,11 +92,12 @@ func (d *Dispatcher) handlePs(ctx context.Context, args []string) error {
 			cmdStr = "-"
 		}
 
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			shortID,
 			name,
 			c.State,
 			pidStr,
+			exitStr,
 			createdStr,
 			cmdStr,
 		); err != nil {

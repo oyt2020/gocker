@@ -176,6 +176,28 @@ func TestDispatcher_PsAndLifecycle(t *testing.T) {
 	}
 }
 
+// ps는 끝난 컨테이너의 종료 코드를 보여 준다. 아직 끝나지 않았거나 알 수 없으면 "-"다.
+func TestDispatcher_PsShowsExitCode(t *testing.T) {
+	code := 137
+	rt := &mockRuntime{containers: []*runtime.ContainerMetadata{
+		{ID: "aaaaaaaaaaaa", CreatedAt: time.Now(), State: runtime.StateStopped, ExitCode: &code},
+		{ID: "bbbbbbbbbbbb", CreatedAt: time.Now(), State: runtime.StateRunning, Pid: 100},
+		{ID: "cccccccccccc", CreatedAt: time.Now(), State: runtime.StateStopped},
+	}}
+	out := captureStdout(t, func() {
+		if err := NewDispatcher(rt, localImages(), nil).Execute(context.Background(), []string{"ps", "-a"}); err != nil {
+			t.Errorf("ps -a: %v", err)
+		}
+	})
+	want := map[string]string{"aaaaaaaaaaaa": "137", "bbbbbbbbbbbb": "-", "cccccccccccc": "-"}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n")[1:] {
+		f := strings.Fields(line) // ID NAME STATUS PID "EXIT CODE" ...
+		if f[4] != want[f[0]] {
+			t.Errorf("exit code of %s = %q, want %q", f[0], f[4], want[f[0]])
+		}
+	}
+}
+
 // shim은 gocker가 내부에서만 쓰는 명령이다: 직접 실행하면 거부하고, 도움말에도 나오지 않는다
 func TestDispatcher_ShimIsInternal(t *testing.T) {
 	d := NewDispatcher(&mockRuntime{}, localImages(), nil)
