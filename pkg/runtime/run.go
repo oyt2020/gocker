@@ -54,7 +54,7 @@ const (
 // child subreaper가 되어 컨테이너 init 프로세스를 입양하고 직접 wait한다 (pkg/reaper 참고).
 // detach에서는 gocker가 컨테이너보다 먼저 종료하므로 종료 코드를 수거할 프로세스가 없다 (데몬/shim이 없는 구조의 한계).
 //
-// 포그라운드 실행 중 ctx가 취소되면 컨테이너를 SIGTERM → (대기) → SIGKILL 순으로 끝낸 뒤 그 종료 코드를 반환한다
+// 포그라운드 실행 중 ctx가 취소되면 컨테이너를 종료 신호(기본 SIGTERM) → (대기) → SIGKILL 순으로 끝낸 뒤 그 종료 코드를 반환한다
 // (waitForExit 참고). 컨테이너를 남겨 둔 채 반환하지 않는다.
 //
 // 정리(--rm, 시작 실패 후 삭제)가 실패하면 그 에러도 함께 반환한다.
@@ -248,16 +248,20 @@ func (r *runcRuntime) waitForExit(ctx context.Context, id string) (int, error) {
 }
 
 // terminate : 취소된 포그라운드 실행의 컨테이너를 끝내고 wait 결과를 반환한다.
-// stop과 같은 절차다: SIGTERM을 보내 스스로 정리할 기회를 주고, cancelStopTimeout 안에 끝나지 않으면 SIGKILL을 보낸다.
+// stop과 같은 절차다: 종료 신호(기본 SIGTERM)를 보내 스스로 정리할 기회를 주고, cancelStopTimeout 안에 끝나지 않으면 SIGKILL을 보낸다.
 //
 // stop과 달리 runc 상태를 폴링하지 않는다. gocker가 컨테이너의 부모이므로 exited(wait 결과)가 종료 순간을 정확히 알려준다.
 // 호출자의 ctx는 이미 취소되어 runc 명령에 쓸 수 없으므로 별도의 컨텍스트를 쓴다.
 func (r *runcRuntime) terminate(id string, exited <-chan exitResult) exitResult {
 	ctx := context.Background()
 
-	// 신호 전송이 실패해도 멈추지 않는다: SIGTERM을 못 보냈으면 바로 SIGKILL로 넘어가고,
+	// 신호 전송이 실패해도 멈추지 않는다: 종료 신호를 못 보냈으면 바로 SIGKILL로 넘어가고,
 	// 끝내 종료를 확인하지 못했을 때 그 원인으로 함께 보고한다.
-	termErr := r.signal(ctx, id, "SIGTERM")
+	stopSignal := store.DefaultStopSignal
+	if meta, err := r.store.Get(id); err == nil {
+		stopSignal = meta.TerminationSignal()
+	}
+	termErr := r.signal(ctx, id, stopSignal)
 	if termErr == nil {
 		select {
 		case res := <-exited:

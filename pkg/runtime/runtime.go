@@ -26,8 +26,10 @@ type CreateOptions struct {
 	ID            string // 비어 있으면 런타임이 생성한다
 	Name          string // 비어 있지 않으면 다른 컨테이너와 겹칠 수 없다 (ErrNameInUse)
 	RootfsTarPath string
-	Command       []string
-	Env           []string
+	Command       []string // 이미지의 Entrypoint까지 합친 전체 명령
+	Env           []string // 비어 있는 기본 변수(PATH, TERM)는 런타임이 채운다
+	WorkingDir    string   // 비어 있으면 /. 없는 디렉터리면 runc가 만든다
+	StopSignal    string   // 중지할 때 먼저 보낼 신호. 비어 있으면 SIGTERM
 	Terminal      bool
 	Hostname      string
 	// Stdout / Stderr 컨테이너 출력 대상. nil이면 non-terminal 모드에서는 container.log로 기록된다.
@@ -113,6 +115,7 @@ func newMetadata(id string, opts CreateOptions, bundlePath string) *ContainerMet
 		Command:    opts.Command,
 		BundlePath: bundlePath,
 		State:      StateCreated,
+		StopSignal: opts.StopSignal,
 	}
 }
 
@@ -193,6 +196,7 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 	spec, err := r.specBuilder.Build(oci.SpecOptions{
 		Args:     opts.Command,
 		Env:      opts.Env,
+		Cwd:      opts.WorkingDir,
 		Terminal: opts.Terminal,
 		Hostname: opts.Hostname,
 		RootFS:   bundle.RootFSDirName,

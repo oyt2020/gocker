@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -50,13 +52,7 @@ func (b *specBuilder) Build(opts SpecOptions) (*specs.Spec, error) {
 		args = []string{"/bin/sh"} // args 필드 기본 값
 	}
 
-	env := opts.Env
-	if len(env) == 0 {
-		env = []string{ // env 필드 기본 값
-			"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-			"TERM=xterm",
-		}
-	}
+	env := withDefaultEnv(opts.Env)
 
 	hostname := opts.Hostname
 	if hostname == "" {
@@ -126,6 +122,24 @@ func (b *specBuilder) Build(opts SpecOptions) (*specs.Spec, error) {
 	return spec, nil
 }
 
+// defaultEnv : 이미지나 사용자가 지정하지 않았을 때 넣는 환경 변수
+var defaultEnv = []string{
+	"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	"TERM=xterm",
+}
+
+// withDefaultEnv : env에 없는 기본 환경 변수만 앞에 채운다
+func withDefaultEnv(env []string) []string {
+	var merged []string
+	for _, def := range defaultEnv {
+		key, _, _ := strings.Cut(def, "=")
+		if !slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, key+"=") }) {
+			merged = append(merged, def)
+		}
+	}
+	return append(merged, env...)
+}
+
 // SaveToFile : 실제 json 파일로 저장
 func (b *specBuilder) SaveToFile(spec *specs.Spec, destPath string) error {
 	data, err := json.MarshalIndent(spec, "", "  ")
@@ -133,7 +147,8 @@ func (b *specBuilder) SaveToFile(spec *specs.Spec, destPath string) error {
 		return fmt.Errorf("marshal OCI spec: %w", err)
 	}
 
-	if err := os.WriteFile(destPath, data, 0644); err != nil {
+	// 환경 변수에 비밀번호가 들어 있을 수 있으므로 root만 읽게 한다
+	if err := os.WriteFile(destPath, data, 0600); err != nil {
 		return fmt.Errorf("write OCI config file to %s: %w", destPath, err)
 	}
 

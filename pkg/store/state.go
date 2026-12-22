@@ -50,6 +50,18 @@ type ContainerMetadata struct {
 	State      ContainerState `json:"state"`
 	Pid        int            `json:"pid"`
 	ExitCode   *int           `json:"exitCode,omitempty"`
+	StopSignal string         `json:"stopSignal,omitempty"` // 이미지가 지정한 종료 신호. 비어 있으면 DefaultStopSignal
+}
+
+// DefaultStopSignal 이미지가 지정하지 않았을 때 컨테이너를 중지하려고 먼저 보내는 신호
+const DefaultStopSignal = "SIGTERM"
+
+// TerminationSignal : 컨테이너를 중지할 때 먼저 보낼 신호 (이것으로 끝나지 않으면 SIGKILL을 보낸다)
+func (m *ContainerMetadata) TerminationSignal() string {
+	if m.StopSignal != "" {
+		return m.StopSignal
+	}
+	return DefaultStopSignal
 }
 
 // 상태 변경은 아래 두 메서드로만 일어난다.

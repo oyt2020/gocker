@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/oyt2020/gocker/pkg/bundle"
+	"github.com/oyt2020/gocker/pkg/oci"
 	"github.com/oyt2020/gocker/pkg/runc"
 	"github.com/oyt2020/gocker/pkg/store"
 )
@@ -1355,4 +1356,71 @@ func TestDelete_RefusesRunningWithoutForce(t *testing.T) {
 		t.Fatalf("force delete: %v", err)
 	}
 	e.assertNoTrace(t, meta.ID)
+}
+
+// 이미지가 지정한 종료 신호(StopSignal)는 레코드에 남아, 다른 gocker 프로세스가 실행하는 stop에서도 쓰인다
+func TestStop_UsesImageStopSignal(t *testing.T) {
+	e := newTestEnv(t)
+	impl := e.rt.(*runcRuntime)
+	impl.stopPollInterval = 5 * time.Millisecond
+	e.runc.keepRunning = true
+	e.runc.ignoreSignals = map[string]bool{"SIGQUIT": true} // 무시하면 SIGKILL로 넘어가는 것도 함께 확인한다
+
+	ctx := context.Background()
+	meta, err := e.rt.Create(ctx, CreateOptions{StopSignal: "SIGQUIT"})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := e.rt.Start(ctx, meta.ID); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := e.rt.Stop(ctx, meta.ID, 30*time.Millisecond); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	e.assertSignals(t, "SIGQUIT", "SIGKILL")
+	e.assertStored(t, meta.ID, StateStopped)
+}
+
+func TestRun_CancelUsesImageStopSignal(t *testing.T) {
+	e, ctx := cancelEnv(t, 30*time.Millisecond, map[string]int{"SIGINT": 3})
+
+	res, err := e.rt.Run(ctx, RunOptions{CreateOptions: CreateOptions{StopSignal: "SIGINT"}})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if res.ExitCode != 3 {
+		t.Fatalf("exit code = %d, want 3", res.ExitCode)
+	}
+	assertEvents(t, e, "kill:SIGINT")
+}
+
+// 프로세스 설정은 config.json에 그대로 전달되고, 비밀번호가 있을 수 있으므로 다른 사용자가 읽을 수 없어야 한다
+func TestCreate_ProcessSettingsReachConfig(t *testing.T) {
+	e := newTestEnv(t)
+	meta, err := e.rt.Create(context.Background(), CreateOptions{
+		Command:    []string{"/entry.sh", "serve"},
+		Env:        []string{"PASSWORD=secret"},
+		WorkingDir: "/data",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	path := e.layout.ConfigPath(meta.ID)
+	spec, err := oci.NewSpecBuilder().LoadFromFile(path)
+	if err != nil {
+		t.Fatalf("load config.json: %v", err)
+	}
+	if got := strings.Join(spec.Process.Args, " "); got != "/entry.sh serve" {
+		t.Errorf("args = %q", got)
+	}
+	if spec.Process.Cwd != "/data" {
+		t.Errorf("cwd = %q", spec.Process.Cwd)
+	}
+	if got := strings.Join(spec.Process.Env, " "); !strings.Contains(got, "PASSWORD=secret") || !strings.Contains(got, "PATH=") {
+		t.Errorf("env = %q", got)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0600 {
+		t.Errorf("config.json must be readable by root only (info=%v, err=%v)", fi, err)
+	}
 }

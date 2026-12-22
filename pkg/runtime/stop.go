@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// defaultStopTimeout stop에서 SIGTERM 이후 종료를 기다리는 기본 시간
+	// defaultStopTimeout stop에서 종료 신호 이후 종료를 기다리는 기본 시간
 	defaultStopTimeout = 10 * time.Second
 	// defaultStopPollInterval stop에서 종료 여부를 확인하는 기본 주기
 	defaultStopPollInterval = 200 * time.Millisecond
@@ -19,7 +19,7 @@ const (
 	defaultKillWaitTimeout = 5 * time.Second
 )
 
-// stop : SIGTERM을 보내고 timeout 동안 종료를 기다린 뒤, 끝나지 않으면 SIGKILL을 보내고 종료를 확인한다.
+// stop : 종료 신호(기본 SIGTERM, 이미지가 StopSignal을 지정했으면 그 신호)를 보내고 timeout 동안 종료를 기다린 뒤, 끝나지 않으면 SIGKILL을 보내고 종료를 확인한다.
 //
 // STOPPED는 "실제로 종료된 것을 확인한 경우"에만 기록한다. 종료를 확인하지 못한 채 반환하는 경로
 // (ctx 취소/만료, runc 조회 실패, 신호 전송 실패, SIGKILL 이후에도 살아 있음)는 모두 에러를 반환하고
@@ -57,8 +57,8 @@ func (r *runcRuntime) stop(ctx context.Context, id string, timeout time.Duration
 		return markStopped()
 	}
 
-	// 1. SIGTERM 전송 후 timeout 동안 종료 대기
-	if err := r.signal(ctx, id, "SIGTERM"); err != nil {
+	// 1. 종료 신호 전송 후 timeout 동안 종료 대기
+	if err := r.signal(ctx, id, meta.TerminationSignal()); err != nil {
 		return err
 	}
 	stopped, err = r.waitStopped(ctx, id, timeout)
