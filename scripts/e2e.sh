@@ -4,6 +4,9 @@
 set -u
 
 GOCKER="${GOCKER:-./gocker}"
+# 테스트에 쓸 alpine 이미지. 익명 다운로드 횟수 제한이 엄격한 Docker Hub 대신 AWS의 공개 미러를 쓴다.
+ALPINE="${E2E_ALPINE:-public.ecr.aws/docker/library/alpine:latest}"
+ARCHIVE=assets/alpine-minirootfs.tar.gz
 TMP=$(mktemp -d)
 FAILED=()
 LAST_OUT=""
@@ -53,8 +56,16 @@ expect_exit() {
   fi
 }
 
+# --- 0. 이미지: 로컬에 없으면 run이 자동으로 받는다 ---
+$GOCKER rmi "$ALPINE" >/dev/null 2>&1
+expect_contains "없는 이미지는 run이 자동으로 다운로드" "^auto-pulled$" $GOCKER run --rm $ALPINE echo auto-pulled
+expect_contains "이미지의 기본 명령(Cmd) 기록" "/bin/sh" sh -c "id=\$($GOCKER create $ALPINE) && $GOCKER ps -a | grep \$id && $GOCKER rm \$id"
+expect_contains "로컬 아카이브 실행 (--rootfs)" "^from-archive$" $GOCKER run --rm --rootfs $ARCHIVE echo from-archive
+expect_exit "이미지 없이 run하면 거부" 1 $GOCKER run --rm
+expect_exit "아카이브를 이미지 자리에 쓰면 거부" 1 $GOCKER run --rm $ARCHIVE echo hi
+
 # --- 1. create → start → stop → rm ---
-run_case "create" $GOCKER create alpine sleep 300
+run_case "create" $GOCKER create $ALPINE sleep 300
 CID=$LAST_OUT
 expect_contains "create 후 ps -a에 존재" "$CID" $GOCKER ps -a -q
 run_case "start" $GOCKER start "$CID"
@@ -63,36 +74,36 @@ run_case "stop" $GOCKER stop -t 2 "$CID"
 run_case "rm" $GOCKER rm "$CID"
 
 # --- 2. run -d (백그라운드) → stop → rm ---
-run_case "run -d" $GOCKER run -d alpine sleep 300
+run_case "run -d" $GOCKER run -d $ALPINE sleep 300
 DID=$LAST_OUT
 expect_contains "run -d 후 ps에 존재(running)" "$DID" $GOCKER ps -q
 run_case "run -d 후 stop" $GOCKER stop -t 2 "$DID"
 run_case "run -d 후 rm" $GOCKER rm "$DID"
 
 # --- 3. run (포그라운드) --rm ---
-expect_contains "run 포그라운드 --rm" "hello" $GOCKER run --rm alpine echo hello
+expect_contains "run 포그라운드 --rm" "hello" $GOCKER run --rm $ALPINE echo hello
 
 # --- 3-1. rootfs 해제: 아카이브에 적힌 권한과 소유자가 컨테이너 안에서 그대로 보인다 ---
-expect_contains "rootfs 특수 권한 보존 (/tmp 1777)" "^1777$" $GOCKER run --rm alpine stat -c %a /tmp
-expect_contains "rootfs 소유자 보존 (/etc/shadow 0:42)" "^0:42$" $GOCKER run --rm alpine stat -c %u:%g /etc/shadow
+expect_contains "rootfs 특수 권한 보존 (/tmp 1777)" "^1777$" $GOCKER run --rm $ALPINE stat -c %a /tmp
+expect_contains "rootfs 소유자 보존 (/etc/shadow 0:42)" "^0:42$" $GOCKER run --rm $ALPINE stat -c %u:%g /etc/shadow
 
 # --- 3-2. 프로세스 설정: 환경 변수, 작업 디렉터리, Entrypoint ---
-expect_contains "run -e" "^hi there$" $GOCKER run --rm -e GREETING="hi there" alpine sh -c 'echo "$GREETING"'
-expect_contains "run -w (없는 디렉터리는 만들어진다)" "^/srv/app$" $GOCKER run --rm -w /srv/app alpine pwd
-expect_contains "run --entrypoint" "^from-entrypoint$" $GOCKER run --rm --entrypoint /bin/echo alpine from-entrypoint
-expect_exit "run -w 상대 경로 거부" 1 $GOCKER run --rm -w relative alpine pwd
+expect_contains "run -e" "^hi there$" $GOCKER run --rm -e GREETING="hi there" $ALPINE sh -c 'echo "$GREETING"'
+expect_contains "run -w (없는 디렉터리는 만들어진다)" "^/srv/app$" $GOCKER run --rm -w /srv/app $ALPINE pwd
+expect_contains "run --entrypoint" "^from-entrypoint$" $GOCKER run --rm --entrypoint /bin/echo $ALPINE from-entrypoint
+expect_exit "run -w 상대 경로 거부" 1 $GOCKER run --rm -w relative $ALPINE pwd
 
 # --- 4. run -t (포그라운드 + 가상 터미널) --rm ---
 # CI에는 실제 TTY가 없으므로 script(1)로 PTY를 붙여 터미널 경로를 검증한다
-expect_contains "run -t 포그라운드 --rm" "tty-ok" script -qec "$GOCKER run -t --rm alpine echo tty-ok" /dev/null
+expect_contains "run -t 포그라운드 --rm" "tty-ok" script -qec "$GOCKER run -t --rm $ALPINE echo tty-ok" /dev/null
 
 # --- 5. 포그라운드 run 종료 코드 전파 (subreaper + wait) ---
-expect_exit "run 종료 코드 전파" 7 $GOCKER run --rm alpine sh -c 'exit 7'
-expect_exit "run -t 종료 코드 전파" 9 script -qec "$GOCKER run -t --rm alpine sh -c 'exit 9'" /dev/null
+expect_exit "run 종료 코드 전파" 7 $GOCKER run --rm $ALPINE sh -c 'exit 7'
+expect_exit "run -t 종료 코드 전파" 9 script -qec "$GOCKER run -t --rm $ALPINE sh -c 'exit 9'" /dev/null
 
 # 시그널로 죽은 컨테이너는 128+시그널 번호. 포그라운드 run을 백그라운드 잡으로 띄우고 밖에서 stop한다.
 # sleep은 컨테이너의 PID 1이라 SIGTERM을 무시하므로 타임아웃 뒤 SIGKILL(9)로 종료된다 → 137
-$GOCKER run --name e2e-sig alpine sleep 300 >"$TMP/sig.log" 2>&1 &
+$GOCKER run --name e2e-sig $ALPINE sleep 300 >"$TMP/sig.log" 2>&1 &
 SIG_JOB=$!
 for _ in $(seq 1 50); do
   $GOCKER ps | grep -q e2e-sig && break
@@ -112,14 +123,14 @@ fi
 run_case "포그라운드 컨테이너 rm" $GOCKER rm e2e-sig
 
 # --- 6. 이미 스스로 종료한 컨테이너 stop (신호 없이 성공해야 한다) → rm ---
-run_case "run -d (즉시 종료)" $GOCKER run -d alpine true
+run_case "run -d (즉시 종료)" $GOCKER run -d $ALPINE true
 XID=$LAST_OUT
 sleep 1
 run_case "종료된 컨테이너 stop" $GOCKER stop -t 2 "$XID"
 run_case "종료된 컨테이너 rm" $GOCKER rm "$XID"
 
 # --- 7. stop 도중 Ctrl+C(SIGINT): 곧바로 실패로 반환하고, 살아 있는 컨테이너를 STOPPED로 기록하지 않는다 ---
-run_case "run -d (SIGTERM 무시)" $GOCKER run -d alpine sleep 300
+run_case "run -d (SIGTERM 무시)" $GOCKER run -d $ALPINE sleep 300
 IID=$LAST_OUT
 # sleep은 PID 1이라 SIGTERM을 무시하므로 stop은 30초 대기에 들어간다. 1초 뒤 SIGINT를 보내 중단시킨다.
 INT_T0=$SECONDS
@@ -138,7 +149,7 @@ expect_contains "취소된 stop 후에도 running" "$IID" $GOCKER ps -q
 run_case "취소된 stop 후 rm -f" $GOCKER rm -f "$IID"
 
 # --- 8. run -d --rm 은 거부된다 (시작 직후 삭제되는 컨테이너를 만들지 않는다) ---
-expect_exit "run -d --rm 거부" 1 $GOCKER run -d --rm alpine sleep 300
+expect_exit "run -d --rm 거부" 1 $GOCKER run -d --rm $ALPINE sleep 300
 n=$((n + 1))
 if [ -z "$($GOCKER ps -a -q)" ]; then
   echo "PASS  거부된 run은 컨테이너를 남기지 않음"
@@ -148,9 +159,9 @@ else
 fi
 
 # --- 9. 이름은 유일해야 한다: 중복 생성 거부, 삭제 후 재사용 ---
-run_case "create --name" $GOCKER create --name e2e-dup alpine sleep 300
-expect_exit "같은 이름으로 create 거부" 1 $GOCKER create --name e2e-dup alpine sleep 300
-expect_exit "같은 이름으로 run 거부" 1 $GOCKER run -d --name e2e-dup alpine sleep 300
+run_case "create --name" $GOCKER create --name e2e-dup $ALPINE sleep 300
+expect_exit "같은 이름으로 create 거부" 1 $GOCKER create --name e2e-dup $ALPINE sleep 300
+expect_exit "같은 이름으로 run 거부" 1 $GOCKER run -d --name e2e-dup $ALPINE sleep 300
 n=$((n + 1))
 DUP_COUNT=$($GOCKER ps -a -q | wc -l)
 if [ "$DUP_COUNT" -eq 1 ]; then
@@ -160,7 +171,7 @@ else
   FAILED+=("이름 중복 거부 후 컨테이너 수=$DUP_COUNT")
 fi
 run_case "이름으로 rm" $GOCKER rm e2e-dup
-run_case "삭제 후 같은 이름 재사용" $GOCKER create --name e2e-dup alpine sleep 300
+run_case "삭제 후 같은 이름 재사용" $GOCKER create --name e2e-dup $ALPINE sleep 300
 run_case "재사용한 컨테이너 rm" $GOCKER rm e2e-dup
 
 # --- 10. 포그라운드 run 중 gocker가 시그널을 받으면: 컨테이너를 끝내고(SIGTERM → 대기 → SIGKILL) 그 종료 코드로 종료 ---
@@ -190,14 +201,14 @@ fg_signal() {
 # SIGTERM / SIGINT 를 받으면 표시를 남기고 종료 코드 7로 끝나는 컨테이너 (정상 정리를 흉내)
 TRAP_SH='trap "echo TRAP-HANDLED; exit 7" TERM INT; while :; do sleep 0.2; done'
 
-fg_signal "run 중 SIGTERM → 컨테이너가 정리 후 종료 (7)" e2e-fg-term TERM 7 TRAP-HANDLED alpine sh -c "$TRAP_SH"
+fg_signal "run 중 SIGTERM → 컨테이너가 정리 후 종료 (7)" e2e-fg-term TERM 7 TRAP-HANDLED "$ALPINE" sh -c "$TRAP_SH"
 run_case "SIGTERM 으로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-term
-fg_signal "run 중 SIGINT → 컨테이너가 정리 후 종료 (7)" e2e-fg-int INT 7 TRAP-HANDLED alpine sh -c "$TRAP_SH"
+fg_signal "run 중 SIGINT → 컨테이너가 정리 후 종료 (7)" e2e-fg-int INT 7 TRAP-HANDLED "$ALPINE" sh -c "$TRAP_SH"
 run_case "SIGINT 로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-int
 # sleep은 PID 1이라 SIGTERM을 무시한다 → 유예 시간 뒤 SIGKILL → 137
-fg_signal "run 중 SIGTERM, 컨테이너가 무시 → SIGKILL (137)" e2e-fg-kill TERM 137 '' alpine sleep 300
+fg_signal "run 중 SIGTERM, 컨테이너가 무시 → SIGKILL (137)" e2e-fg-kill TERM 137 '' "$ALPINE" sleep 300
 run_case "SIGKILL 로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-kill
-fg_signal "run --rm 중 SIGTERM → 정리 기회를 준 뒤 삭제 (7)" e2e-fg-rm TERM 7 TRAP-HANDLED --rm alpine sh -c "$TRAP_SH"
+fg_signal "run --rm 중 SIGTERM → 정리 기회를 준 뒤 삭제 (7)" e2e-fg-rm TERM 7 TRAP-HANDLED --rm "$ALPINE" sh -c "$TRAP_SH"
 n=$((n + 1))
 if [ -z "$($GOCKER ps -a -q)" ]; then
   echo "PASS  시그널 테스트 후 남은 컨테이너 없음"

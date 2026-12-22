@@ -126,9 +126,8 @@ S=create
 t C01 $S "create alpine → 12자리 ID 출력"            0 '^[0-9a-f]{12}$' '$G create alpine'
 C1=$(last)
 t C02 $S "생성 직후 상태는 CREATED, 기본 명령은 /bin/sh" 0 '' 'eq "$(obs $C1)" CREATED && eq "$(st $C1)" CREATED && eq "$(cmdof $C1)" "/bin/sh"'
-t C03 $S "인자 없는 create → 기본 이미지와 기본 명령" 0 '^[0-9a-f]{12}$' '$G create'
-C3=$(last)
-t C04 $S "인자 없는 create의 이미지/명령 기록"        0 '' 'eq "$(imgof $C3)" "$IMG" && eq "$(cmdof $C3)" "/bin/sh"'
+t C03 $S "create: 이미지를 지정하지 않으면 실패"      nz '이미지를 지정해야' '$G create'
+t C04 $S "이미지 이름과 기본 명령이 기록됨"           0 '' 'eq "$(imgof $C1)" docker.io/library/alpine:latest && eq "$(cmdof $C1)" "/bin/sh"'
 t C05 $S "create alpine:latest sleep 300 → 명령 기록" 0 '^[0-9a-f]{12}$' '$G create alpine:latest sleep 300'
 C5=$(last)
 t C06 $S "지정한 명령이 기록됨"                       0 '' 'eq "$(cmdof $C5)" "sleep 300"'
@@ -144,7 +143,7 @@ t C12 $S "--hostname 이 컨테이너에 적용됨 (start 후 로그 확인)" 0 
 t C13 $S "--rootfs 로 아카이브 지정 (인자는 모두 명령)" 0 '^[0-9a-f]{12}$' '$G create --rootfs $IMG sleep 300'
 C13=$(last)
 t C14 $S "--rootfs 사용 시 이미지/명령 기록"          0 '' 'eq "$(imgof $C13)" "$IMG" && eq "$(cmdof $C13)" "sleep 300"'
-t C15 $S "아카이브 경로를 이미지 자리에 직접 지정"    0 '^[0-9a-f]{12}$' '$G create $IMG echo hi'
+t C15 $S "아카이브를 이미지 자리에 쓰면 --rootfs 안내" nz '--rootfs' '$G create $IMG echo hi'
 SNAP=$(snap)
 t C16 $S "존재하지 않는 --rootfs 는 실패"             nz '' '$G create --rootfs /nonexistent/rootfs.tar.gz sh'
 t C17 $S "실패한 create는 롤백되어 흔적이 없음"       0 '' 'eq "$(snap)" "$SNAP"'
@@ -153,7 +152,7 @@ t C19 $S "runc create 실패 후 롤백되어 흔적이 없음"   0 '' 'eq "$(sn
 t C20 $S "create -t (거부하지 않음)"                  0 '^[0-9a-f]{12}$' '$G create -t alpine sh'
 C20=$(last)
 t C21 $S "create -t 컨테이너를 start 하면 RUNNING"    0 '' '$G start $C20 && sleep 1 && eq "$(obs $C20)" RUNNING'
-t C22 $S "[관찰] 알 수 없는 이미지 이름(nginx:latest)" any '' '$G create nginx:latest; echo "rc=$?"'
+t C22 $S "존재하지 않는 이미지는 실패하고 흔적이 없음" 0 '' 's=$(snap); ! $G create gocker-no-such-image-xyz && eq "$(snap)" "$s"'
 t C23 $S "정의되지 않은 플래그는 실패"                nz 'flag provided but not defined' '$G create --bogus alpine'
 t C24 $S "create -e, -w, --entrypoint 가 start 때 적용됨" 0 '^/tmp:from-env$' 'id=$($G create -e V=from-env -w /tmp --entrypoint /bin/sh alpine -c "echo \$PWD:\$V") && $G start $id >/dev/null && sleep 1 && clog $id'
 t C25 $S "config.json 은 root 만 읽을 수 있음"          0 '^600$' 'id=$($G create -e PASSWORD=secret alpine) && stat -c %a $ROOT/containers/$id/config.json'
@@ -214,7 +213,7 @@ t R22 $S "-i (TTY 없이 표준 입력 전달)"               0 '^piped-in$' 'ec
 t R23 $S "--hostname 지정"                            0 '^h-run$' '$G run --rm --hostname h-run alpine hostname'
 t R24 $S "기본 호스트명은 gocker"                     0 '^gocker$' '$G run --rm alpine hostname'
 t R25 $S "--rootfs 지정 (인자는 모두 명령)"           0 '^via-rootfs$' '$G run --rm --rootfs $IMG echo via-rootfs'
-t R26 $S "인자 없는 run (기본 이미지, /bin/sh, 입력 없음 → 즉시 종료)" 0 '' '$G run --rm'
+t R26 $S "run: 이미지를 지정하지 않으면 실패"         nz '이미지를 지정해야' '$G run --rm'
 SNAP=$(snap)
 t R27 $S "존재하지 않는 실행 파일은 실패"             nz '' '$G run --rm alpine /no/such/binary'
 t R28 $S "실패한 run (--rm 없음)도 롤백되어 흔적 없음" 0 '' '$G run --name r-bad alpine /no/such/binary; [ $? -ne 0 ] && eq "$(snap)" "$SNAP" && eq "$(idof r-bad)" ""'
