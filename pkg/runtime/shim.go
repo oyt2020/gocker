@@ -16,7 +16,8 @@ const defaultShimExitTimeout = 5 * time.Second
 // Shim : 백그라운드 컨테이너 id를 맡는 shim 프로세스의 본체 (`gocker shim <id>`).
 //
 // 포그라운드 run이 gocker 안에서 하는 일을 별도 프로세스에서 한다: subreaper가 되어 `runc create`를 실행하고,
-// 컨테이너의 부모로 남아 종료 코드를 레코드에 기록한다. 컨테이너를 시작하고 중지하는 것은 여전히 각 gocker 명령이 한다.
+// 컨테이너의 부모로 남아 종료 코드를 레코드에 기록한다. 가상 터미널이 있으면 컨테이너가 끝날 때까지 쥐고 있으면서 출력을
+// container.log로 옮긴다. 컨테이너를 시작하고 중지하는 것은 여전히 각 gocker 명령이 한다.
 //
 // ready는 컨테이너를 만든 결과를 자신을 띄운 gocker에 알린다. 그때까지 그 gocker가 컨테이너 잠금을 쥐고 기다리므로,
 // ready를 부르기 전에는 잠금을 잡지 않는다.
@@ -57,12 +58,17 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string) (proc container
 	if err := r.reaper.Adopt(); err != nil {
 		return proc, fmt.Errorf("become child subreaper: %w", err)
 	}
-	proc, err = r.runcCreate(ctx, id, processIO{terminal: meta.Terminal})
-	if err == nil {
-		// 아직 터미널을 유지하지 않는다: 여기서 닫히면 컨테이너 프로세스가 끝나고, 이후 start는 실패한다 (알려진 한계)
-		_ = proc.terminal.close()
+
+	pio := processIO{terminal: meta.Terminal}
+	if meta.Terminal {
+		// 가상 터미널의 출력은 컨테이너가 파일에 직접 쓸 수 없으므로 shim이 옮긴다. 파일은 shim이 끝날 때 함께 닫힌다.
+		logFile, err := r.openLog(id)
+		if err != nil {
+			return proc, err
+		}
+		pio.stdout = logFile
 	}
-	return proc, err
+	return r.runcCreate(ctx, id, pio)
 }
 
 // endContainer : 컨테이너를 끝내거나 지우는 action을 컨테이너 잠금 안에서 실행하고, 성공하면 shim이 끝날 때까지 기다린다.

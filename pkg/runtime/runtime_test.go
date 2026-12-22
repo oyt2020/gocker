@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -486,25 +487,6 @@ func TestCreate_MasterReceiveFailureRollsBackRuncContainer(t *testing.T) {
 	// 아무도 가져가지 않은 master는 Console.Close가 회수한다
 	if _, err := e.runc.console.slave.Write([]byte("x")); err == nil {
 		t.Fatalf("untaken pty master leaked")
-	}
-}
-
-// create -t: shim이 아직 master를 유지하지 않는다 (이후 start는 실패한다. 알려진 한계)
-func TestCreate_TerminalDoesNotKeepMaster(t *testing.T) {
-	e := newTestEnv(t)
-
-	meta, err := e.rt.Create(context.Background(), CreateOptions{Terminal: true})
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	if e.runc.console.closed == 0 {
-		t.Fatalf("console must be closed after create")
-	}
-	if _, err := e.runc.console.slave.Write([]byte("x")); err == nil {
-		t.Fatalf("pty master must be closed when Create returns")
-	}
-	if _, err := e.store.Get(meta.ID); err != nil {
-		t.Fatalf("record missing: %v", err)
 	}
 }
 
@@ -1612,6 +1594,107 @@ func TestShim_RecordsExitOfDetachedContainer(t *testing.T) {
 	assertEvents(t, e) // 스스로 끝난 컨테이너에는 신호를 보내지 않는다
 }
 
+func (e *testEnv) readLog(t *testing.T, id string) string {
+	t.Helper()
+	data, err := os.ReadFile(e.layout.LogFilePath(id))
+	if err != nil {
+		t.Fatalf("read container.log: %v", err)
+	}
+	return string(data)
+}
+
+// create -t: 터미널은 shim이 컨테이너가 끝날 때까지 쥐고 있고, 거기서 나온 출력을 container.log로 옮긴다
+func TestShim_KeepsTerminalAndLogsOutput(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.output = "hello from pty\r\n"
+	ctx := context.Background()
+
+	meta, err := e.rt.Create(ctx, CreateOptions{Terminal: true})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := e.runc.console.slave.Write([]byte("before start\r\n")); err != nil {
+		t.Fatalf("the terminal must stay open after create returns: %v", err)
+	}
+	if err := e.rt.Start(ctx, meta.ID); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	e.shimReaper.release(5)
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	e.assertExitCode(t, meta.ID, 5)
+	if log := e.readLog(t, meta.ID); log != "before start\r\nhello from pty\r\n" {
+		t.Fatalf("container.log = %q", log)
+	}
+}
+
+// 종료 코드가 보이는 순간에는 container.log도 완성되어 있다
+func TestShim_LogIsCompleteWhenExitIsRecorded(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	var id, seen string
+	e.shims.rt.store = exitHook{e.store, func() { seen = e.readLog(t, id) }}
+
+	meta, err := e.rt.Create(context.Background(), CreateOptions{Terminal: true})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	id = meta.ID
+	// 컨테이너가 끝났을 때 마지막 출력이 아직 터미널에 남아 있는 상황
+	time.AfterFunc(100*time.Millisecond, func() {
+		_, _ = e.runc.console.slave.Write([]byte("last words\r\n"))
+		_ = e.runc.console.slave.Close()
+	})
+	e.shimReaper.release(0)
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	if seen != "last words\r\n" {
+		t.Fatalf("container.log = %q when the exit code was recorded", seen)
+	}
+}
+
+// unpackFunc : rootfs를 푸는 대신 함수를 부르는 RootFSSource
+type unpackFunc func(dir string) error
+
+func (f unpackFunc) Unpack(_ context.Context, dir string) error { return f(dir) }
+
+// 터미널의 출력을 로그에 쓰지 못해도 컨테이너는 멈추지 않고 종료 코드도 기록된다. 이유는 shim이 (shim.log에) 남긴다.
+func TestShim_ReportsLostOutput(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.output = "hello from pty\r\n"
+	fullDisk := unpackFunc(func(dir string) error { // 쓸 때마다 "공간 없음"으로 실패하는 장치
+		return os.Symlink("/dev/full", filepath.Join(filepath.Dir(dir), bundle.LogFileName))
+	})
+
+	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{Terminal: true, RootFS: fullDisk}, Detach: true})
+	if err != nil {
+		t.Fatalf("run -d -t: %v", err)
+	}
+	e.shimReaper.release(3)
+	if err := e.waitShim(t); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("shim error = %v, want the reason the output was lost", err)
+	}
+	e.assertExitCode(t, res.ID, 3)
+}
+
+// 출력을 기록할 수 없으면 컨테이너를 만들지 않는다
+func TestShim_LogOpenFailureFailsCreate(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const id = "abcdef012345"
+	blocked := unpackFunc(func(dir string) error {
+		return os.Mkdir(filepath.Join(filepath.Dir(dir), bundle.LogFileName), 0755)
+	})
+
+	if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id, Terminal: true, RootFS: blocked}); !errors.Is(err, unix.EISDIR) {
+		t.Fatalf("create error = %v, want the reason container.log cannot be opened", err)
+	}
+	if err := e.waitShim(t); err == nil {
+		t.Fatalf("the shim must fail as well")
+	}
+	e.assertNoTrace(t, id)
+}
+
 // 컨테이너를 만들지 못하면 원인을 gocker에 알리고 끝난다. gocker는 흔적을 남기지 않는다.
 func TestShim_CreateFailureIsReported(t *testing.T) {
 	e := liveShimEnv(t, nil)
@@ -1631,7 +1714,7 @@ func TestShim_CreateFailureIsReported(t *testing.T) {
 // 결과를 알리기 전에 gocker가 죽으면 맡을 이유가 없는 runc 컨테이너를 지우고 끝난다. 남은 레코드와 번들은 rm으로 정리된다.
 func TestShim_GockerDiedBeforeReady(t *testing.T) {
 	e := newTestEnv(t)
-	meta, err := e.rt.Create(context.Background(), CreateOptions{})
+	meta, err := e.rt.Create(context.Background(), CreateOptions{Terminal: true})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -1641,6 +1724,9 @@ func TestShim_GockerDiedBeforeReady(t *testing.T) {
 		t.Fatalf("shim error = %v, want the report failure", err)
 	}
 	assertEvents(t, e, "delete")
+	if _, err := e.runc.console.slave.Write([]byte("x")); err == nil {
+		t.Fatalf("the terminal must be closed when the shim gives up")
+	}
 	if err := e.rt.Delete(context.Background(), meta.ID, false); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
