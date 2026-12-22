@@ -220,6 +220,7 @@ fi
 # --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---
 # 익명 다운로드 횟수 제한이 있는 Docker Hub 대신 quay.io의 작은 이미지를 쓴다
 E2E_IMG=quay.io/prometheus/busybox:latest
+$GOCKER rmi $E2E_IMG >/dev/null 2>&1   # 이미 받아 둔 이미지가 있어도 "처음 받는" 상황에서 시작한다
 expect_contains "pull" "다운로드 완료" $GOCKER pull $E2E_IMG
 expect_contains "pull 후 images에 존재" "$E2E_IMG" $GOCKER images
 expect_contains "다시 pull하면 최신 상태" "이미 최신입니다" $GOCKER pull $E2E_IMG
