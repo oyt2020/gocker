@@ -62,6 +62,8 @@ func (d *Dispatcher) dispatch(ctx context.Context, args []string) error {
 		return d.handleStop(ctx, cmdArgs)
 	case "ps":
 		return d.handlePs(ctx, cmdArgs)
+	case "logs":
+		return d.handleLogs(ctx, cmdArgs)
 	case "rm":
 		return d.handleRm(ctx, cmdArgs)
 	case "exec":
@@ -93,6 +95,7 @@ func (d *Dispatcher) printUsage() {
 	fmt.Println("  run         새 컨테이너에서 명령어 실행")
 	fmt.Println("  stop        실행 중인 하나 이상의 컨테이너 중지")
 	fmt.Println("  ps          컨테이너 목록 출력")
+	fmt.Println("  logs        백그라운드 컨테이너의 출력 표시")
 	fmt.Println("  rm          하나 이상의 컨테이너 및 번들 삭제")
 	fmt.Println("\n이미지 관리 (레지스트리와 로컬 저장소):")
 	fmt.Println("  pull        원격 레지스트리에서 이미지 다운로드")

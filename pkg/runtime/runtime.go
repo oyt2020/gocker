@@ -37,6 +37,7 @@ type CreateOptions struct {
 	StopSignal string       // 중지할 때 먼저 보낼 신호. 비어 있으면 SIGTERM
 	Terminal   bool
 	Hostname   string
+	AutoRemove bool // 컨테이너가 끝나면 삭제한다 (--rm). 컨테이너를 맡은 프로세스(포그라운드 run 또는 shim)가 지운다
 }
 
 // ContainerRuntime 컨테이너 라이프사이클 관리 인터페이스 (CLI에 대한 API 경계)
@@ -68,6 +69,7 @@ type runcRuntime struct {
 	cancelStopTimeout time.Duration // 포그라운드 실행이 취소되었을 때 SIGTERM 이후 종료를 기다리는 시간
 	shimStopTimeout   time.Duration // shim이 종료 요청을 받았을 때 SIGTERM 이후 컨테이너의 종료를 기다리는 시간
 	shimExitTimeout   time.Duration // 컨테이너가 끝난 뒤 shim이 종료 코드를 기록하고 끝나기를 기다리는 최대 시간
+	shimRemoveTimeout time.Duration // shim이 컨테이너를 지우는 일까지 맡았을 때(AutoRemove) 기다리는 최대 시간
 }
 
 // NewContainerRuntime : ContainerRuntime 생성 (nil 인자는 기본 구현 사용)
@@ -103,6 +105,7 @@ func NewContainerRuntime(bm bundle.BundleManager, sb oci.SpecBuilder, rc runc.Ru
 		cancelStopTimeout: defaultCancelStopTimeout,
 		shimStopTimeout:   defaultStopTimeout,
 		shimExitTimeout:   defaultShimExitTimeout,
+		shimRemoveTimeout: defaultShimRemoveTimeout,
 	}
 }
 
@@ -130,6 +133,7 @@ func newMetadata(id string, opts CreateOptions, bundlePath string) *ContainerMet
 		Terminal:   opts.Terminal,
 		State:      StateCreated,
 		StopSignal: opts.StopSignal,
+		AutoRemove: opts.AutoRemove,
 	}
 }
 

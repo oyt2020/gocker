@@ -326,16 +326,24 @@ func TestDispatcher_RunInteractiveStdin(t *testing.T) {
 	}
 }
 
-// -d --rm: 시작 직후 삭제되는 컨테이너를 만들지 않도록 런타임을 호출하기 전에 거부한다
-func TestDispatcher_RunRejectsDetachWithRm(t *testing.T) {
+// --rm은 포그라운드와 백그라운드에서 모두 런타임에 전달된다
+func TestDispatcher_RunPassesAutoRemove(t *testing.T) {
 	rt := &mockRuntime{}
 	d := NewDispatcher(rt, localImages(), nil)
 
-	if err := d.Execute(context.Background(), []string{"run", "-d", "--rm", "alpine", "sleep", "1"}); err == nil {
-		t.Fatalf("expected error for run -d --rm")
+	_ = captureStdout(t, func() {
+		for _, args := range [][]string{{"run", "--rm"}, {"run", "-d", "--rm"}, {"run", "-d"}} {
+			if err := d.Execute(context.Background(), append(args, "alpine", "sleep", "1")); err != nil {
+				t.Errorf("%v: %v", args, err)
+			}
+		}
+	})
+	var got []bool
+	for _, o := range rt.runOpts {
+		got = append(got, o.AutoRemove)
 	}
-	if len(rt.runOpts) != 0 {
-		t.Fatalf("runtime must not be called for a rejected run, got %d call(s)", len(rt.runOpts))
+	if fmt.Sprint(got) != "[true true false]" {
+		t.Fatalf("auto remove = %v", got)
 	}
 }
 

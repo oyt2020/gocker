@@ -15,7 +15,7 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 
 	name := runCmd.String("name", "", "컨테이너 이름 지정")
 	detach := runCmd.Bool("d", false, "백그라운드에서 실행")
-	rm := runCmd.Bool("rm", false, "컨테이너 종료 시 자동 삭제 (-d와 함께 사용할 수 없음)")
+	rm := runCmd.Bool("rm", false, "컨테이너 종료 시 자동 삭제")
 	tty := runCmd.Bool("t", false, "가상 터미널(TTY) 할당")
 	interactive := runCmd.Bool("i", false, "표준 입력(stdin)을 컨테이너에 연결 (-d에서는 무시됨)")
 	it := runCmd.Bool("it", false, "대화형 가상 터미널 할당 (-i -t)")
@@ -35,6 +35,8 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 		fmt.Println("  gocker run -it alpine sh")
 		fmt.Println("\n  # 일회성 명령어 실행 후 자동 삭제")
 		fmt.Println("  gocker run --rm alpine echo 'Hello Gocker'")
+		fmt.Println("\n  # 백그라운드로 실행하고 끝나면 자동 삭제")
+		fmt.Println("  gocker run -d --rm --name job alpine sleep 60")
 		fmt.Println("\n  # 환경 변수와 작업 디렉터리 지정")
 		fmt.Println("  gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'")
 		fmt.Println("\n  # 특정 RootFS 아카이브 지정 실행")
@@ -48,11 +50,6 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	if *it {
 		*tty = true
 		*interactive = true
-	}
-
-	// 백그라운드 컨테이너가 끝난 뒤의 삭제는 shim이 맡아야 하는데 아직 구현하지 않았다
-	if *detach && *rm {
-		return fmt.Errorf("-d와 --rm은 함께 사용할 수 없습니다 (백그라운드 컨테이너는 종료 후 'gocker rm'으로 삭제하세요)")
 	}
 
 	src, err := d.resolveSource(ctx, *rootfs, runCmd.Args())
@@ -75,9 +72,9 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 			StopSignal: proc.StopSignal,
 			Terminal:   *tty,
 			Hostname:   *hostname,
+			AutoRemove: *rm,
 		},
 		Detach: *detach,
-		Remove: *rm,
 	}
 
 	// stdio 연결 정책은 CLI가 결정한다:

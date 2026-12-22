@@ -396,7 +396,7 @@ type fakeLauncher struct {
 
 func (f *fakeLauncher) Launch(ctx context.Context, id, logPath string) error {
 	if f.alive == nil {
-		proc, err := f.rt.shimCreate(ctx, id)
+		_, proc, err := f.rt.shimCreate(ctx, id)
 		for _, output := range proc.outputs {
 			_ = output.src.Close() // 프로세스가 죽으면 커널이 닫는다
 		}
@@ -559,9 +559,8 @@ func TestRun_TerminalCopiesOutputAndRemoves(t *testing.T) {
 	defer cancel()
 
 	res, err := e.rt.Run(ctx, RunOptions{
-		CreateOptions: CreateOptions{Terminal: true},
+		CreateOptions: CreateOptions{Terminal: true, AutoRemove: true},
 		Stdout:        &out,
-		Remove:        true,
 	})
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -623,7 +622,7 @@ func TestRun_TerminalReturnsExitCode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	res, err := e.rt.Run(ctx, RunOptions{CreateOptions: CreateOptions{Terminal: true}, Remove: true})
+	res, err := e.rt.Run(ctx, RunOptions{CreateOptions: CreateOptions{Terminal: true, AutoRemove: true}})
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -733,7 +732,7 @@ func TestRun_CancelEscalatesToSigkill(t *testing.T) {
 func TestRun_CancelWithRemoveStopsBeforeDelete(t *testing.T) {
 	e, ctx := cancelEnv(t, 30*time.Millisecond, map[string]int{"SIGTERM": 7})
 
-	res, err := e.rt.Run(ctx, RunOptions{Remove: true})
+	res, err := e.rt.Run(ctx, RunOptions{CreateOptions: CreateOptions{AutoRemove: true}})
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -801,7 +800,7 @@ func TestRun_ForegroundConnectsStdin(t *testing.T) {
 	defer pr.Close()
 	defer pw.Close()
 
-	if _, err := e.rt.Run(context.Background(), RunOptions{Stdin: pr, Remove: true}); err != nil {
+	if _, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: true}, Stdin: pr}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if e.runc.createStdin != io.Reader(pr) {
@@ -813,7 +812,7 @@ func TestRun_ForegroundConnectsStdin(t *testing.T) {
 func TestRun_ForegroundWithoutStdinPassesNone(t *testing.T) {
 	e := newTestEnv(t)
 
-	if _, err := e.rt.Run(context.Background(), RunOptions{Remove: true}); err != nil {
+	if _, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: true}}); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if e.runc.createStdin != nil {
@@ -849,22 +848,6 @@ func TestRun_NonFileStdinIsRejected(t *testing.T) {
 	}
 	if list, _ := e.store.List(); len(list) != 0 {
 		t.Fatalf("rejected run must not create a container: %+v", list)
-	}
-}
-
-// detach + remove: 시작 직후 삭제되는 컨테이너를 만들지 않도록, 아무것도 만들기 전에 거부한다
-func TestRun_DetachWithRemoveIsRejected(t *testing.T) {
-	e := newTestEnv(t)
-
-	_, err := e.rt.Run(context.Background(), RunOptions{Detach: true, Remove: true})
-	if !errors.Is(err, ErrDetachWithRemove) {
-		t.Fatalf("run error = %v, want ErrDetachWithRemove", err)
-	}
-	if list, _ := e.store.List(); len(list) != 0 {
-		t.Fatalf("rejected run must not create a container: %+v", list)
-	}
-	if len(e.runc.deleted) != 0 || e.reaper.adoptCount() != 0 {
-		t.Fatalf("rejected run must not touch runc or the reaper")
 	}
 }
 
@@ -1333,7 +1316,7 @@ func TestRun_RemoveFailureIsReported(t *testing.T) {
 	boom := errors.New("runc delete failed: device or resource busy")
 	e.runc.setDeleteErr(boom)
 
-	res, err := e.rt.Run(context.Background(), RunOptions{Remove: true})
+	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: true}})
 	if !errors.Is(err, boom) {
 		t.Fatalf("run error = %v, want it to wrap the cleanup failure", err)
 	}
@@ -1985,6 +1968,87 @@ func TestShim_NeverStartedContainerHasNoExitCode(t *testing.T) {
 	if stored.State != StateStopped || stored.ExitCode != nil || !stored.FinishedAt.IsZero() {
 		t.Fatalf("record = %+v, want STOPPED without an exit code", stored)
 	}
+}
+
+// run -d --rm: 컨테이너가 스스로 끝나면 shim이 흔적 없이 지운다
+func TestShim_AutoRemovesFinishedContainer(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	id := e.runDetached(t, CreateOptions{AutoRemove: true})
+	e.assertStored(t, id, StateRunning)
+
+	e.shimReaper.release(7)
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	assertEvents(t, e, "delete")
+	e.assertNoTrace(t, id)
+}
+
+// 지우지 못하면 이유를 남기고, 종료 코드가 기록된 레코드를 남겨 rm으로 다시 지울 수 있게 한다
+func TestShim_AutoRemoveFailureKeepsRecord(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	id := e.runDetached(t, CreateOptions{AutoRemove: true})
+	boom := errors.New("runc delete failed: device or resource busy")
+	e.runc.setDeleteErr(boom)
+
+	e.shimReaper.release(7)
+	if err := e.waitShim(t); !errors.Is(err, boom) {
+		t.Fatalf("shim error = %v, want the reason the container was not removed", err)
+	}
+	e.assertExitCode(t, id, 7)
+
+	e.runc.setDeleteErr(nil)
+	if err := e.rt.Delete(context.Background(), id, true); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	e.assertNoTrace(t, id)
+}
+
+// stop은 --rm 컨테이너가 지워진 뒤에 반환한다. 큰 이미지는 지우는 데 오래 걸리므로 보통의 제한 시간보다 더 기다린다.
+func TestStop_AutoRemoveReturnsAfterRemoval(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.rt.(*runcRuntime).shimExitTimeout = 20 * time.Millisecond
+	e.runc.onStopped = func(string) {
+		time.AfterFunc(150*time.Millisecond, func() { e.shimReaper.release(143) })
+	}
+	id := e.runDetached(t, CreateOptions{AutoRemove: true})
+
+	if err := e.rt.Stop(context.Background(), id, time.Second); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	e.assertNoTrace(t, id)
+}
+
+// 사용자가 rm -f로 먼저 지웠으면 shim은 할 일이 없고, 에러도 아니다
+func TestDelete_AutoRemoveContainer(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	id := e.runDetached(t, CreateOptions{AutoRemove: true})
+	time.AfterFunc(50*time.Millisecond, func() { e.shimReaper.release(137) })
+
+	if err := e.rt.Delete(context.Background(), id, true); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	e.assertNoTrace(t, id)
+}
+
+// run -d --rm에서 시작에 실패하면 gocker가 바로 치운다. 남아 있던 shim도 조용히 끝난다.
+func TestRun_DetachWithRemoveStartFailure(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	boom := errors.New("start failed")
+	e.runc.startErr = boom
+	time.AfterFunc(50*time.Millisecond, func() { e.shimReaper.release(137) }) // runc delete -f로 죽은 프로세스
+
+	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: true}, Detach: true})
+	if !errors.Is(err, boom) {
+		t.Fatalf("run error = %v, want the start failure", err)
+	}
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	e.assertNoTrace(t, res.ID)
 }
 
 // logs -f: 새 출력을 이어서 보여 주다가, 컨테이너가 끝나면 마지막 출력까지 보여 주고 반환한다

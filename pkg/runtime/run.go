@@ -13,10 +13,6 @@ import (
 	"github.com/oyt2020/gocker/pkg/store"
 )
 
-// ErrDetachWithRemove 종료 시 자동 삭제(Remove)는 아직 포그라운드 실행에서만 가능하다.
-// detach된 컨테이너의 삭제는 컨테이너가 끝날 때까지 남아 있는 shim이 맡아야 하는데, 아직 구현하지 않았다.
-var ErrDetachWithRemove = errors.New("remove-on-exit cannot be combined with detach yet")
-
 // ErrStdinNotFile 가상 터미널 없이 표준 입력을 연결하려면 *os.File이어야 한다.
 // 파일이 아닌 Reader는 os/exec가 파이프와 복사 고루틴으로 중계하는데, 그러면 `runc create`가 입력이 끝날 때까지 반환하지 않는다.
 var ErrStdinNotFile = errors.New("stdin must be an *os.File when no terminal is allocated")
@@ -25,7 +21,6 @@ var ErrStdinNotFile = errors.New("stdin must be an *os.File when no terminal is 
 type RunOptions struct {
 	CreateOptions
 	Detach bool
-	Remove bool // --rm (종료 시 자동 삭제). Detach와 함께 쓸 수 없다 (ErrDetachWithRemove)
 
 	// 아래 셋은 포그라운드 실행에서만 쓴다. detach된 컨테이너는 gocker보다 오래 살기 때문에 gocker의 입출력에 연결하지 않는다:
 	// 입력은 없고(attach가 아직 없다) 출력은 container.log로 간다.
@@ -63,10 +58,6 @@ const defaultCancelStopTimeout = 2 * time.Second
 //
 // 정리(--rm, 시작 실패 후 삭제)가 실패하면 그 에러도 함께 반환한다.
 func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResult, err error) {
-	if opts.Detach && opts.Remove {
-		return RunResult{ExitCode: -1}, ErrDetachWithRemove
-	}
-
 	// 포그라운드 + 가상 터미널 X 에서 컨테이너에 직접 연결할 표준 입력 (아무것도 만들기 전에 검증한다)
 	var stdin *os.File
 	if !opts.Detach && !opts.Terminal && opts.Stdin != nil {
@@ -92,7 +83,7 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 		}
 	}
 
-	if opts.Remove {
+	if opts.AutoRemove && !opts.Detach { // detach면 컨테이너가 끝날 때 shim이 지운다
 		defer func() {
 			if cErr := r.cleanup(id); cErr != nil {
 				err = errors.Join(err, cErr)

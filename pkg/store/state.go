@@ -56,6 +56,7 @@ type ContainerMetadata struct {
 	FinishedAt time.Time `json:"finishedAt,omitzero"`
 	ExitCode   *int      `json:"exitCode,omitempty"`
 	StopSignal string    `json:"stopSignal,omitempty"` // 이미지가 지정한 종료 신호. 비어 있으면 DefaultStopSignal
+	AutoRemove bool      `json:"autoRemove,omitempty"` // 끝나면 컨테이너를 맡은 프로세스가 삭제한다 (--rm)
 }
 
 // DefaultStopSignal 이미지가 지정하지 않았을 때 컨테이너를 중지하려고 먼저 보내는 신호
