@@ -56,6 +56,27 @@ expect_exit() {
   fi
 }
 
+# expect_eq <설명> <기대 값> <실제 값>
+expect_eq() {
+  n=$((n + 1))
+  if [ "$2" = "$3" ]; then
+    echo "PASS  $1"
+  else
+    echo "FAIL  $1 (결과='$3', 기대='$2')"
+    FAILED+=("$1  ->  결과='$3', 기대='$2'")
+  fi
+}
+
+# exit_of <ID 또는 이름> : ps -a의 EXIT CODE 열
+exit_of() { $GOCKER ps -a | awk -v c="$1" '$1==c || $2==c {print $5}'; }
+# wait_exit <ID 또는 이름> : 종료 코드가 기록될 때까지 최대 5초 기다린다
+wait_exit() {
+  for _ in $(seq 1 50); do
+    [ "$(exit_of "$1")" != - ] && return
+    sleep 0.1
+  done
+}
+
 # --- 0. 이미지: 로컬에 없으면 run이 자동으로 받는다 ---
 $GOCKER rmi "$ALPINE" >/dev/null 2>&1
 expect_contains "없는 이미지는 run이 자동으로 다운로드" "^auto-pulled$" $GOCKER run --rm $ALPINE echo auto-pulled
@@ -216,6 +237,45 @@ else
   echo "FAIL  시그널 테스트 후 컨테이너가 남음"
   FAILED+=("시그널 테스트 후 컨테이너가 남음")
 fi
+
+# --- 11. shim: gocker가 끝난 뒤에도 백그라운드 컨테이너의 종료 코드를 기록한다 ---
+run_case "run -d (exit 7)" $GOCKER run -d --name e2e-exit $ALPINE sh -c 'sleep 0.5; exit 7'
+XID=$LAST_OUT
+wait_exit e2e-exit
+expect_eq "run -d 컨테이너의 종료 코드 기록" 7 "$(exit_of e2e-exit)"
+sleep 0.2
+expect_eq "컨테이너가 끝나면 shim도 끝남" "" "$(pgrep -f "^gocker shim $XID\$")"
+run_case "종료된 컨테이너 rm" $GOCKER rm e2e-exit
+
+run_case "create (exit 5)" $GOCKER create --name e2e-exit2 $ALPINE sh -c 'exit 5'
+run_case "start (exit 5)" $GOCKER start e2e-exit2
+wait_exit e2e-exit2
+expect_eq "create + start 컨테이너의 종료 코드 기록" 5 "$(exit_of e2e-exit2)"
+run_case "종료된 컨테이너 rm" $GOCKER rm e2e-exit2
+
+run_case "run -d" $GOCKER run -d --name e2e-kill $ALPINE sleep 300
+run_case "stop -t 1" $GOCKER stop -t 1 e2e-kill
+expect_eq "stop 직후 종료 코드 확인 (SIGKILL=137)" 137 "$(exit_of e2e-kill)"
+run_case "중지된 컨테이너 rm" $GOCKER rm e2e-kill
+
+# shim이 SIGTERM을 받으면(시스템 종료 등) 컨테이너에 정리할 기회를 주고 종료 코드를 남긴다
+run_case "run -d (SIGTERM 처리)" $GOCKER run -d --name e2e-term $ALPINE sh -c "$TRAP_SH"
+XID=$LAST_OUT
+sleep 0.3 # 컨테이너 안의 셸이 trap을 설치할 시간
+pkill -TERM -f "^gocker shim $XID\$"
+wait_exit e2e-term
+expect_eq "shim에 SIGTERM → 컨테이너가 정리 후 종료 (7)" 7 "$(exit_of e2e-term)"
+run_case "종료된 컨테이너 rm" $GOCKER rm e2e-term
+
+# shim이 강제로 죽으면 종료 코드만 잃고, 컨테이너는 계속 실행되며 관리할 수 있다
+run_case "run -d" $GOCKER run -d --name e2e-orphan $ALPINE sleep 300
+XID=$LAST_OUT
+pkill -KILL -f "^gocker shim $XID\$"
+expect_contains "shim이 강제로 죽어도 컨테이너는 running" "$XID" $GOCKER ps -q
+run_case "shim이 없는 컨테이너 stop" $GOCKER stop -t 1 e2e-orphan
+expect_eq "shim이 없으면 종료 코드를 알 수 없음" - "$(exit_of e2e-orphan)"
+run_case "shim이 없는 컨테이너 rm" $GOCKER rm e2e-orphan
+expect_eq "남은 shim 없음" "" "$(pgrep -x gocker-shim)"
 
 # --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---
 # 익명 다운로드 횟수 제한이 있는 Docker Hub 대신 quay.io의 작은 이미지를 쓴다

@@ -25,17 +25,28 @@ nameof(){ $G ps -a | awk -v id="$1" '$1==id{print $2}'; }
 idof()  { $G ps -a | awk -v n="$1" '$2==n{print $1}'; }                # 이름 → ID
 count() { $G ps -a -q | wc -l; }
 clog()  { cat "$ROOT/containers/$1/container.log"; }
+shimof(){ pgrep -f "^gocker shim $1\$"; }                              # 컨테이너를 맡은 shim의 PID
+nshim() { pgrep -xc gocker-shim; }                                       # shim 수
+waitec(){ for _ in $(seq 100); do [ "$(ec "$1")" != none ] && return; sleep 0.05; done; echo "no exit code after 5s"; return 1; }  # 종료 코드가 기록될 때까지
+par()   { seq "$1" | xargs -P 4 -I{} bash -c ". $H; $2"; }                # $2를 $1번, 4개씩 동시에. 하나라도 실패하면 실패
+stop43(){ # SIGTERM을 받으면 43으로 끝나는 컨테이너를 stop하고, 반환 직후 종료 코드를 확인한다
+  local id; id=$($G run -d alpine sh -c 'trap "exit 43" TERM; echo READY; while :; do sleep 0.05; done') || return 1
+  until clog "$id" | grep -q READY; do sleep 0.02; done
+  $G stop -t 10 "$id" >/dev/null && eq "$(ec "$id")" 43
+}
+rmgone(){ local id; id=$($G run -d alpine sleep 300) && $G rm -f "$id" >/dev/null && gone "$id"; }
 gone()  {
   [ ! -e "$ROOT/state/$1.json" ] || { echo "record remains"; return 1; }
   [ ! -e "$ROOT/state/$1.lock" ] || { echo "lock file remains"; return 1; }
   [ ! -e "$ROOT/containers/$1" ] || { echo "bundle remains"; return 1; }
   ! runc list -q 2>/dev/null | grep -qx "$1" || { echo "runc container remains"; return 1; }
+  ! shimof "$1" >/dev/null || { echo "shim remains"; return 1; }
 }
 eq()    { [ "$1" = "$2" ] || { echo "got '$1', want '$2'"; return 1; }; }
 nrec()  { ls "$ROOT/state" 2>/dev/null | grep -c ".json$"; }           # 레코드 수
 nbun()  { ls "$ROOT/containers" 2>/dev/null | wc -l; }                   # 번들 수
 nrunc() { runc list -q 2>/dev/null | wc -l; }                            # runc 컨테이너 수
-snap()  { echo "ps=$(count) bundles=$(nbun) records=$(nrec) runc=$(nrunc)"; }  # 리소스 스냅샷
+snap()  { echo "ps=$(count) bundles=$(nbun) records=$(nrec) runc=$(nrunc) shim=$(nshim)"; }  # 리소스 스냅샷
 EOF
 . "$H"
 
@@ -280,7 +291,7 @@ t T13 $S "이미 STOPPED 인 컨테이너 stop 은 성공 (멱등)" 0 '' '$G sto
 TI=$($G create alpine sleep 300)
 t T14 $S "CREATED (시작 전) 컨테이너 stop"            0 '' '$G stop -t 1 $TI && eq "$(st $TI)" STOPPED'
 TJ=$($G run -d alpine true); sleep 1
-t T15 $S "스스로 종료한 컨테이너 stop → STOPPED 기록" 0 '' 'eq "$(st $TJ)" RUNNING && $G stop -t 5 $TJ && eq "$(st $TJ)" STOPPED'
+t T15 $S "스스로 종료한 컨테이너는 STOPPED로 기록되어 있고 stop은 성공" 0 '' 'eq "$(st $TJ)" STOPPED && eq "$(ec $TJ)" 0 && $G stop -t 5 $TJ && eq "$(st $TJ)" STOPPED && eq "$(ec $TJ)" 0'
 durchk T16 $S "스스로 종료한 컨테이너는 대기 없이 반환" 0 1500
 t T17 $S "존재하지 않는 컨테이너는 실패"              nz 'not found' '$G stop no-such-container'
 t T18 $S "인자 없으면 실패"                           nz '' '$G stop'
@@ -295,7 +306,7 @@ t T24 $S "중단 전 대상은 중지됨, 이후 대상은 그대로"  0 '' 'eq 
 TMO=30 t T25 $S "stop 대기 중 SIGINT → 곧바로 실패로 반환" 124 'context canceled|interrupt' 'timeout -s INT 1 $G stop -t 30 $TL'
 durchk T26 $S "SIGINT 후 30초를 기다리지 않음" 900 8000
 t T27 $S "취소된 stop 은 STOPPED 로 기록하지 않음"    0 '' 'eq "$(st $TL)" RUNNING && eq "$(obs $TL)" RUNNING'
-t T28 $S "[관찰] detach 컨테이너의 종료 코드 기록"    any '' 'echo "exitCode=$(ec $TA)"'
+t T28 $S "detach 컨테이너의 종료 코드 기록"            0 '' 'eq "$(ec $TA)" 137 && eq "$(ec $TC)" 0'
 clean
 
 ############################################################ ps
@@ -308,7 +319,7 @@ PS_=$($G run -d --name p-stopped alpine sleep 300); $G stop -t 1 $PS_ >/dev/null
 t P03 $S "ps: 실행 중인 컨테이너만"                   0 '' 'out=$($G ps); echo "$out"; echo "$out" | grep -q p-running && ! echo "$out" | grep -qE "p-created|p-stopped"'
 t P04 $S "ps -a: 모든 상태"                           0 '' 'out=$($G ps -a); echo "$out"; eq "$(obs $PC)" CREATED && eq "$(obs $PR)" RUNNING && eq "$(obs $PS_)" STOPPED'
 t P05 $S "ps --all"                                   0 '' 'eq "$($G ps --all | wc -l)" 4'
-t P06 $S "헤더 열 구성"                               0 '^CONTAINER ID +NAME +STATUS +PID +CREATED +COMMAND' '$G ps -a'
+t P06 $S "헤더 열 구성"                               0 '^CONTAINER ID +NAME +STATUS +PID +EXIT CODE +CREATED +COMMAND' '$G ps -a'
 t P07 $S "PID 열: 실행 중이면 숫자, 아니면 -"         0 '' '[ "$(cpid $PR)" -gt 0 ] && eq "$(cpid $PC)" - && eq "$(cpid $PS_)" -'
 t P08 $S "ps -q: 실행 중인 ID만"                      0 '' 'eq "$($G ps -q)" "$PR"'
 t P09 $S "ps -a -q: 모든 ID"                          0 '' 'out=$($G ps -a -q | sort | tr "\n" " "); want=$(printf "%s\n" $PC $PR $PS_ | sort | tr "\n" " "); eq "$out" "$want"'
@@ -319,6 +330,7 @@ t P13 $S "CREATED 열 표시 (N seconds ago)"            0 'seconds ago|minutes 
 PL=$($G create alpine sh -c 'echo this-is-a-very-long-command-line-for-truncation')
 t P14 $S "긴 명령은 30자로 잘려 ... 로 표시"          0 '\.\.\.$' '$G ps -a | awk -v id=$PL "\$1==id"'
 t P15 $S "[관찰] ps -aq (묶은 단축 플래그)"           any '' '$G ps -aq; echo "rc=$?"'
+t P16 $S "EXIT CODE 열: 끝났으면 종료 코드, 아니면 -"  0 '' 'x() { $G ps -a | awk -v id="$1" "\$1==id{print \$5}"; }; eq "$(x $PS_)" 137 && eq "$(x $PR)" - && eq "$(x $PC)" -'
 clean
 
 ############################################################ rm
@@ -350,12 +362,42 @@ t M16 $S "중단 전 대상은 삭제됨, 이후 대상은 그대로"  0 '' 'gon
 ML=$($G run -d alpine sleep 300); $G stop -t 1 $ML >/dev/null 2>&1
 t M17 $S "rm -f 로 STOPPED 컨테이너 삭제"             0 '' '$G rm -f $ML && gone $ML'
 # 유령 RUNNING: 저장은 RUNNING 인데 runc 가 컨테이너를 모르는 상태 (재부팅으로 /run/runc 가 비워진 경우와 같음)
-MM=$($G run -d alpine sleep 300); runc delete -f $MM >/dev/null 2>&1
+# 살아 있는 shim은 컨테이너가 끝나면 STOPPED를 기록하므로, 재부팅 때처럼 shim을 먼저 죽인다
+MM=$($G run -d alpine sleep 300); kill -KILL $(shimof $MM); runc delete -f $MM >/dev/null 2>&1
 t M18 $S "유령 RUNNING: ps -a 에 STOPPED 로 표시, ps 에는 없음" 0 '' 'eq "$(st $MM)" RUNNING && eq "$(obs $MM)" STOPPED && ! $G ps -q | grep -q $MM'
 t M19 $S "유령 RUNNING: -f 없이 rm 가능"              0 '' '$G rm $MM && gone $MM'
 $G rm $MK >/dev/null 2>&1
-t M20 $S "모두 삭제한 뒤 저장소/번들/runc 에 남은 것 없음" 0 '' 'eq "$(ls $ROOT/state | wc -l)" 0 && eq "$(ls $ROOT/containers | wc -l)" 0 && eq "$(runc list -q | wc -l)" 0'
+t M20 $S "모두 삭제한 뒤 저장소/번들/runc/shim 에 남은 것 없음" 0 '' 'eq "$(ls $ROOT/state | wc -l)" 0 && eq "$(ls $ROOT/containers | wc -l)" 0 && eq "$(runc list -q | wc -l)" 0 && eq "$(nshim)" 0'
 clean
+
+############################################################ shim (gocker가 끝난 뒤 백그라운드 컨테이너를 맡는 프로세스)
+S=shim
+t H01 $S "run -d: 스스로 끝난 컨테이너의 종료 코드 기록" 0 '' "id=\$(\$G run -d alpine sh -c 'sleep 0.3; exit 7') && waitec \$id && eq \"\$(ec \$id)\" 7 && eq \"\$(st \$id)\" STOPPED"
+t H02 $S "create + start: 종료 코드 기록"              0 '' "id=\$(\$G create alpine sh -c 'exit 5') && \$G start \$id && waitec \$id && eq \"\$(ec \$id)\" 5"
+t H03 $S "시그널로 죽은 컨테이너는 128+시그널 번호"     0 '' 'id=$($G run -d alpine sleep 300) && kill -KILL $(cpid $id) && waitec $id && eq "$(ec $id)" 137'
+t H04 $S "시작/종료 시각 기록 (약 1초 차이)"            0 '' 'id=$($G run -d alpine sleep 1) && waitec $id && d=$(jq -r "[.startedAt,.finishedAt] | map(sub(\"\\\\..*Z\"; \"Z\") | fromdate) | .[1]-.[0]" $ROOT/state/$id.json) && echo "diff=$d" && [ "$d" -ge 1 ] && [ "$d" -le 2 ]'
+t H05 $S "stop 직후 종료 코드를 읽을 수 있음 (20번, 4개씩 동시에)" 0 '' 'par 20 stop43'
+HA=$($G run -d alpine sleep 300)
+t H06 $S "shim 하나가 컨테이너의 부모이고, 새 세션에서 실행됨" 0 '' 'p=$(shimof $HA) && eq "$(echo "$p" | wc -l)" 1 && eq "$(ps -o ppid= -p $(cpid $HA) | tr -d " ")" $p && eq "$(ps -o sid= -p $p | tr -d " ")" $p && eq "$(ps -o ppid= -p $p | tr -d " ")" 1'
+t H07 $S "shim은 gocker의 작업 디렉터리와 출력을 붙잡지 않음" 0 '' 'p=$(shimof $HA) && eq "$(readlink /proc/$p/cwd)" / && eq "$(readlink /proc/$p/fd/0)" /dev/null && eq "$(readlink /proc/$p/fd/1)" $ROOT/containers/$HA/shim.log && eq "$(cat $ROOT/containers/$HA/shim.log)" ""'
+t H08 $S "shim은 SIGHUP에 죽지 않음"                    0 '' 'p=$(shimof $HA) && kill -HUP $p && sleep 0.3 && eq "$(shimof $HA)" $p && eq "$(obs $HA)" RUNNING'
+t H09 $S "컨테이너가 끝나면 shim도 끝남"                0 '' '$G stop -t 1 $HA && ! shimof $HA'
+t H10 $S "rm -f 가 반환하면 shim도 없음 (20번, 4개씩 동시에)" 0 '' 'par 20 rmgone'
+t H11 $S "시작하지 않은 컨테이너도 shim이 맡고, rm 하면 끝남" 0 '' 'id=$($G create alpine sleep 300) && shimof $id && $G rm $id && gone $id'
+t H12 $S "터미널이 닫혀도 백그라운드 컨테이너는 계속 실행" 0 '' 'script -qec "$G run -d --name h-tty alpine sleep 300" /dev/null >/dev/null && sleep 0.5 && id=$(idof h-tty) && eq "$(obs $id)" RUNNING && shimof $id && $G stop -t 1 $id && eq "$(ec $id)" 137'
+t H13 $S "shim에 SIGTERM → 컨테이너가 정리하고 종료 코드 기록" 0 'TRAP-TERM' 'id=$($G run -d alpine sh -c "$TRAPCMD") && sleep 0.5 && kill -TERM $(shimof $id) && waitec $id && clog $id && eq "$(ec $id)" 43 && sleep 0.2 && ! shimof $id'
+t H14 $S "shim이 강제로 죽어도 컨테이너는 실행되고 stop, rm 가능" 0 '' 'id=$($G run -d alpine sleep 300) && kill -KILL $(shimof $id) && sleep 0.3 && eq "$(obs $id)" RUNNING && $G stop -t 1 $id && eq "$(st $id)" STOPPED && eq "$(ec $id)" none && $G rm $id && gone $id'
+t H15 $S "만들지 못한 컨테이너는 shim을 남기지 않음"     0 '' 's=$(snap); ! $G run -d alpine /no/such/binary && ! $G create alpine /no/such/binary && eq "$(snap)" "$s"'
+t H16 $S "셸이 잡고 있던 잠금 파일이 shim에 넘어가지 않음" 0 '' 'f=$OUT/h16.lock; exec 9>$f; flock 9; id=$($G run -d alpine sleep 300); exec 9>&-; flock -n $f true && $G rm -f $id'
+t H17 $S "shim 명령을 직접 실행하면 거부"               nz 'cannot be run directly' '$G shim $HA'
+# runc create 가 오래 걸리는 상황: 앞에서 잠시 멈추는 가짜 runc 를 PATH 앞에 둔다
+mkdir -p "$OUT/slowbin"; REAL_RUNC=$(command -v runc)
+printf '#!/bin/sh\n[ "$3" = create ] && sleep 2\nexec %s "$@"\n' "$REAL_RUNC" > "$OUT/slowbin/runc"; chmod +x "$OUT/slowbin/runc"
+SNAP=$(snap)
+t H18 $S "생성 도중 SIGINT → 곧바로 실패하고 흔적 없음"  0 '' 's=$(date +%s%N); PATH=$OUT/slowbin:$PATH timeout -s INT 1 $G create --name h-int alpine sleep 300; e=$(( ($(date +%s%N)-s)/1000000 )); echo "${e}ms"; [ $e -lt 1900 ] && sleep 2 && eq "$(snap)" "$SNAP" && eq "$(idof h-int)" ""'
+t H19 $S "생성 도중 gocker가 강제로 죽으면 rm으로 정리할 수 있는 레코드만 남음" 0 '' 'PATH=$OUT/slowbin:$PATH timeout -s KILL 1 $G create --name h-kill alpine sleep 300; sleep 2; id=$(idof h-kill) && ! shimof $id && ! runc state $id 2>/dev/null && $G rm $id && gone $id && eq "$(snap)" "$SNAP"'
+clean
+t H20 $S "남은 shim 없음"                                0 '' 'eq "$(nshim)" 0'
 
 ############################################################ 이미지 (레지스트리와 로컬 저장소. containerd를 쓰지 않는다)
 S=이미지
