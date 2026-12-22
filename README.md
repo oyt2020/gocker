@@ -4,7 +4,8 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 
 - 상주 프로세스(데몬, shim)가 없다. 명령 한 번이 프로세스 한 번이다.
 - 컨테이너 라이프사이클 명령(`create`, `start`, `run`, `stop`, `ps`, `rm`)은 containerd 없이 동작한다.
-- 이미지 관련 명령(`pull`, `images`)과 `exec`, `version`은 Phase 1에서 만든 containerd 기반 구현을 쓴다.
+- 이미지 명령(`pull`, `images`, `rmi`)은 레지스트리와 직접 통신하고 자체 저장소를 쓴다. 역시 containerd가 필요 없다.
+- `exec`와 `version`은 Phase 1에서 만든 containerd 기반 구현을 쓴다.
 
 | 명령 | 설명 | 백엔드 |
 |---|---|---|
@@ -14,8 +15,9 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 | [`stop`](#gocker-stop) | 실행 중인 컨테이너를 중지한다 | runc |
 | [`ps`](#gocker-ps) | 컨테이너 목록을 출력한다 | runc |
 | [`rm`](#gocker-rm) | 컨테이너를 삭제한다 | runc |
-| [`pull`](#gocker-pull) | 이미지를 내려받는다 | containerd |
-| [`images`](#gocker-images) | 내려받은 이미지 목록을 출력한다 | containerd |
+| [`pull`](#gocker-pull) | 이미지를 내려받는다 | 레지스트리, 이미지 저장소 |
+| [`images`](#gocker-images) | 내려받은 이미지 목록을 출력한다 | 이미지 저장소 |
+| [`rmi`](#gocker-rmi) | 이미지를 삭제한다 | 이미지 저장소 |
 | [`exec`](#gocker-exec) | 실행 중인 containerd 컨테이너 안에서 명령을 실행한다 | containerd |
 | [`version`](#gocker-version) | 버전 정보를 출력한다 | containerd |
 
@@ -36,7 +38,8 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 | OS | Ubuntu 24.04 (Linux 전용) |
 | Go | 1.26.6 |
 | runc | 필수. `create`, `start`, `run`, `stop`, `ps`, `rm`이 사용한다 |
-| containerd | `pull`, `images`, `exec`, `version`을 쓸 때만 필요하다 |
+| containerd | `exec`, `version`을 쓸 때만 필요하다 |
+| 네트워크 | `pull`을 쓸 때만 필요하다. HTTPS로 레지스트리에 접속한다 |
 | 권한 | root. runc 실행과 `/var/lib/gocker` 접근에 필요하다 |
 
 ### 외부 패키지
@@ -44,10 +47,13 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 1. github.com/containerd/containerd/v2
 2. github.com/containerd/errdefs
 3. github.com/containerd/platforms
-4. github.com/opencontainers/image-spec
-5. github.com/opencontainers/runtime-spec
-6. golang.org/x/sys
-7. golang.org/x/term
+4. github.com/distribution/reference
+5. github.com/opencontainers/go-digest
+6. github.com/opencontainers/image-spec
+7. github.com/opencontainers/runtime-spec
+8. golang.org/x/sync
+9. golang.org/x/sys
+10. golang.org/x/term
 
 ## 준비
 
@@ -449,68 +455,62 @@ gocker rm box1 box2 box3
 
 ## gocker pull
 
-containerd를 사용하여 컨테이너 이미지를 로컬로 다운로드합니다.
-
-이미지를 pull하면 이미지 실행에 필요한 레이어가 함께 다운로드되며, 지정된 snapshotter를 사용하여 이미지의 파일 시스템을 unpack합니다.
+공개 레지스트리에서 이미지를 내려받아 로컬 이미지 저장소에 넣습니다. containerd는 필요하지 않습니다.
 
 > [!NOTE]
-> `pull`로 받은 이미지는 containerd에 저장됩니다. Phase 2의 `create`와 `run`은 이 이미지를 쓰지 않고 로컬 rootfs 아카이브를 씁니다.
+> `create`와 `run`은 아직 이 이미지를 쓰지 않고 로컬 rootfs 아카이브를 씁니다.
 
 ### Usage
 
 ```bash
-gocker pull [OPTIONS] <image>
+gocker pull [OPTIONS] IMAGE
 ```
 
-이미지 이름은 `docker.io/library/busybox:latest`처럼 레지스트리를 포함한 전체 이름으로 써야 합니다.
+이미지 이름은 Docker와 같은 규칙으로 해석합니다.
+
+| 입력 | 해석 |
+|---|---|
+| `nginx` | `docker.io/library/nginx:latest` |
+| `grafana/grafana:11.0.0` | `docker.io/grafana/grafana:11.0.0` |
+| `quay.io/prometheus/prometheus` | `quay.io/prometheus/prometheus:latest` |
+| `nginx@sha256:...` | 그 digest의 이미지. 태그를 함께 적으면 태그는 무시한다 |
 
 ### Options
 
 | 옵션 | 설명 |
 |---|---|
-| `--platform` | 다운로드할 이미지의 대상 플랫폼을 지정합니다. 예: `linux/amd64`, `linux/arm64` |
-| `--snapshotter` | 이미지 레이어를 unpack할 때 사용할 snapshotter를 지정합니다. 예: `overlayfs`, `native` |
-| `--ns` | 네임스페이스를 지정합니다. (기본값: `default`) |
+| `--platform` | 내려받을 이미지의 플랫폼을 지정합니다. 예: `linux/amd64`, `linux/arm64` (기본값: 호스트의 플랫폼) |
 | `-h` | `pull` 명령어의 도움말을 출력합니다. |
-
-`--platform`을 지정하지 않으면 현재 시스템의 기본 플랫폼을 사용합니다.
-
-`snapshotter`를 별도로 지정하지 않으면 containerd에 설정된 기본 snapshotter를 사용합니다.
 
 ### Examples
 
 ```bash
-gocker pull docker.io/library/busybox:latest
+gocker pull nginx
 ```
 
 ```bash
-gocker pull --platform=linux/amd64 docker.io/library/busybox:latest
+gocker pull quay.io/prometheus/prometheus:latest
 ```
 
 ```bash
-gocker pull --snapshotter=overlayfs docker.io/library/busybox:latest
-```
-
-```bash
-gocker pull --platform=linux/amd64 --snapshotter=overlayfs docker.io/library/busybox:latest
+gocker pull --platform=linux/arm64 busybox
 ```
 
 ### 동작 방식
 
-`gocker pull`은 내부적으로 containerd의 Pull API를 사용하여 이미지를 다운로드합니다.
+1. 레지스트리에 매니페스트를 요청합니다. 인증이 필요하다고 답하면 응답이 알려 준 주소에서 익명 토큰을 발급받습니다.
+2. 여러 플랫폼을 지원하는 이미지면 지정한 플랫폼의 매니페스트를 고릅니다.
+3. 이미지 설정과 레이어를 내려받습니다. 레이어는 최대 3개씩 동시에 받고, 이미 있는 레이어는 받지 않습니다.
+4. 내용의 크기와 digest를 검증합니다. 일치하지 않으면 저장하지 않습니다.
+5. 모두 저장한 뒤 마지막에 이름을 붙입니다. 도중에 실패하거나 취소하면 이미지가 목록에 나타나지 않고, 다시 받을 때 이미 받은 레이어를 재사용합니다.
 
-1. 이미지와 관련된 메타데이터를 다운로드합니다.
-2. 지정된 플랫폼에 맞는 이미지 manifest와 레이어를 가져옵니다.
-3. 이미지 레이어를 content store에 저장합니다.
-4. 지정된 snapshotter를 사용하여 이미지 파일 시스템을 unpack합니다.
+같은 이름을 다시 받아 내용이 바뀌면 새 이미지로 교체하고, 이전 이미지만 쓰던 레이어는 지웁니다. 한 이름은 한 플랫폼의 이미지만 가리킵니다.
 
 ---
 
 ## gocker images
 
-containerd에 로컬로 저장된 컨테이너 이미지 목록을 출력합니다.
-
-이미지 이름 필터링, 대상 플랫폼과의 일치 여부 확인, 이미지 크기 및 다이제스트(ID)를 확인할 수 있습니다.
+로컬 이미지 저장소에 있는 이미지 목록을 출력합니다.
 
 ### Usage
 
@@ -522,12 +522,9 @@ gocker images [OPTIONS]
 
 | 옵션 | 설명 |
 |---|---|
-| `--name` | 이미지 이름, 태그, 레지스트리의 부분 일치 필터입니다. 예: `nginx`, `docker` |
-| `--platform` | 조회할 이미지의 대상 플랫폼을 지정합니다. 예: `linux/amd64`, `linux/arm64` |
-| `--ns` | 네임스페이스를 지정합니다. (기본값: `default`) |
+| `--name` | 이미지 이름, 태그, 레지스트리의 부분 일치 필터입니다. 대소문자를 구분하지 않습니다. 예: `nginx`, `docker` |
+| `--platform` | 이 플랫폼의 이미지만 출력합니다. 예: `linux/amd64`, `linux/arm64` |
 | `-h` | `images` 명령어의 도움말을 출력합니다. |
-
-`--platform`을 지정하면 해당 플랫폼의 이미지 크기 및 호스트 플랫폼과의 일치 여부를 매칭하여 표시합니다.
 
 ### Examples
 
@@ -543,19 +540,46 @@ gocker images --name=nginx
 gocker images --platform=linux/amd64
 ```
 
+### 출력
+
+| 열 | 내용 |
+|---|---|
+| `REPOSITORY` | 태그까지 포함한 전체 이름 |
+| `IMAGE ID` | 이미지 설정 digest의 앞 12자리. 이름이 달라도 내용이 같으면 같다 |
+| `SIZE` | 내려받은 크기. 압축된 상태라 컨테이너의 rootfs보다 작다 |
+| `PLATFORM STATUS` | 이미지의 플랫폼과 호스트에서 실행할 수 있는지 여부 |
+
+---
+
+## gocker rmi
+
+로컬 이미지를 삭제합니다.
+
+### Usage
+
 ```bash
-gocker images --ns=default
+gocker rmi IMAGE [IMAGE...]
+```
+
+이미지는 이름 또는 이미지 ID(앞 4자리 이상)로 지정합니다. 한 이미지에 이름이 여러 개면 이름으로 지정해야 합니다.
+
+### Examples
+
+```bash
+gocker rmi nginx:latest
+```
+
+```bash
+gocker rmi 55a13bb4bd5f
 ```
 
 ### 동작 방식
 
-`gocker images`는 내부적으로 containerd의 ListImages API를 사용하여 로컬에 저장된 이미지 목록을 가져옵니다.
+1. 목록에서 이름을 뺍니다.
+2. 남은 이미지 중 어느 것도 쓰지 않는 레이어를 지우고, 확보한 크기를 출력합니다.
 
-1. 지정된 네임스페이스(`--ns`, 기본값: `default`)에 등록된 모든 이미지를 조회합니다.
-2. `--name` 옵션이 지정된 경우, 대소문자를 구분하지 않고 이미지 전체 이름(`Repository`)에 해당 키워드가 포함된 이미지만 필터링합니다.
-3. `--platform` 옵션이 지정된 경우 대상 플랫폼에 맞는 크기(`SIZE`)와 호스트 플랫폼과의 일치 여부(`PLATFORM STATUS`)를 계산합니다.
-4. 플랫폼을 별도로 지정하지 않은 경우 호스트 기본 플랫폼과의 일치 여부를 확인하며, 불일치 시 이미지 하위 매니페스트(Children)를 탐색하여 다운로드된 실제 플랫폼 정보를 찾아 표시합니다.
-5. 조회된 결과를 `REPOSITORY`, `IMAGE ID`(12자리 다이제스트), `SIZE`, `PLATFORM STATUS` 컬럼 형태로 정렬하여 출력합니다.
+- 컨테이너는 자기 rootfs를 따로 가지고 있으므로, 이미지를 지워도 이미 만든 컨테이너에는 영향이 없습니다.
+- 다른 gocker가 이미지를 받는 중이면 레이어를 지우지 않고 넘어갑니다(`0 B 확보`). 남은 레이어는 다음 `rmi`가 지웁니다.
 
 ---
 
@@ -641,7 +665,8 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 | `-ti`, `-aq` 같은 묶은 플래그 | 지원하지 않는다 |
 | rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 컨테이너 프로세스가 root로 실행되고 user namespace와 seccomp가 없다 |
 | `exec` | containerd 컨테이너만 대상이다 |
-| `pull` | `alpine:latest` 같은 짧은 이름을 받지 못한다 |
+| `pull` | 공개 이미지만 받을 수 있다. 로그인이 필요한 이미지, HTTP나 자체 서명 인증서를 쓰는 레지스트리는 지원하지 않는다 |
+| 내려받은 이미지 | 아직 `create`와 `run`에 쓸 수 없다 |
 
 ## 테스트
 
@@ -651,7 +676,7 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 go test ./...
 ```
 
-E2E 테스트는 root 권한과 runc, `assets/alpine-minirootfs.tar.gz`가 필요하다. 먼저 빌드한 뒤 실행한다.
+E2E 테스트는 root 권한과 runc, 네트워크, `assets/alpine-minirootfs.tar.gz`가 필요하다. 먼저 빌드한 뒤 실행한다.
 
 ```bash
 sudo bash scripts/e2e.sh

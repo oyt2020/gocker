@@ -1,6 +1,7 @@
 # Gocker Phase 2 아키텍처
 
 - 기준: `phase2_clean` 브랜치, 커밋 `e8bf747` (2026-11-17)
+- 이후 변경: 이미지 관련 구조는 `phase2_image` 브랜치 기준이다 (2026-12-22)
 - 범위: OCI 번들을 직접 만들고 runc CLI로 컨테이너를 제어하는 Phase 2 구조
 - 관련 문서: [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md), [테스트 보고서](phase2-test-report.md)
 
@@ -18,8 +19,9 @@ Gocker는 **데몬이 없는 CLI**다. 명령 한 번이 프로세스 한 번이
 flowchart TD
     main["main.go<br/>시그널을 ctx 취소로 변환, 조립"] --> cli["pkg/cli<br/>플래그 파싱, stdio 연결, 종료 코드"]
     cli --> rt["pkg/runtime<br/>라이프사이클 조율 (API 경계)"]
-    cli --> img["pkg/image<br/>이미지 인자 해석"]
-    cli --> ctd["pkg/containerd<br/>pull / images / version / exec"]
+    cli --> img["pkg/image<br/>pull, 이미지 저장소, 이미지 인자 해석"]
+    img --> reg["pkg/registry<br/>매니페스트, blob, 익명 토큰"]
+    cli --> ctd["pkg/containerd<br/>version / exec"]
     rt --> store["pkg/store<br/>레코드, 상태 머신, 잠금"]
     rt --> bundle["pkg/bundle<br/>번들 디렉터리, 경로"]
     rt --> oci["pkg/oci<br/>config.json 생성"]
@@ -28,6 +30,8 @@ flowchart TD
     rt --> util["pkg/util<br/>ID 생성과 검증, tar 해제"]
     bundle --> util
     store --> util
+    img --> util
+    reg --> regsrv(["공개 레지스트리"])
     runc --> runcbin(["runc 바이너리"])
     ctd --> ctdd(["containerd 데몬"])
 ```
@@ -44,8 +48,9 @@ flowchart TD
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
-| `pkg/image` | `alpine`, 아카이브 경로 같은 이미지 인자를 rootfs 아카이브 경로와 명령으로 분리 | 이미지 다운로드 |
-| `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제 | |
+| `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 인자를 rootfs 아카이브 경로와 명령으로 분리 | HTTP 통신, 레이어 해제 |
+| `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
+| `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
 | `pkg/containerd` | Phase 1에서 만든 containerd 클라이언트 | runc 기반 컨테이너 |
 
 ### `pkg/runtime` 내부 파일
@@ -64,17 +69,20 @@ flowchart TD
 - **CLI는 `runtime`만 안다.** `store`의 타입은 `runtime`이 별칭으로 내보내므로 CLI가 `store`를 직접 import하지 않는다.
 - **`runtime`은 하위 패키지를 인터페이스로 주입받는다.** `NewContainerRuntime(bundle, oci, runc, store, reaper)`에 `nil`을 넘기면 기본 구현을 쓴다. 단위 테스트는 여기에 가짜 runc와 가짜 reaper를 넣는다.
 - **하위 패키지끼리는 서로를 모른다.** `store`, `bundle`, `oci`, `runc`, `reaper`는 `util` 외에 서로를 import하지 않는다. 이들을 엮는 것은 `runtime`뿐이다.
+- **이미지 쪽은 런타임과 독립적이다.** `pkg/image`와 `pkg/registry`는 `runtime`과 그 하위 패키지를 모르고, `runtime`도 이들을 모른다. CLI가 `image.Manager` 인터페이스로 호출한다.
 - **외부 프로세스 호출은 두 곳에만 있다.** runc 바이너리는 `pkg/runc`, containerd 데몬은 `pkg/containerd`를 통해서만 접근한다.
+- **네트워크 통신은 `pkg/registry`에만 있다.**
 
 ## 4. 명령과 백엔드
 
 | 명령 | 백엔드 | 비고 |
 |---|---|---|
 | `create`, `start`, `run`, `stop`, `ps`, `rm` | runc | Phase 2에서 새로 구현. containerd가 꺼져 있어도 동작한다 |
-| `pull`, `images`, `version` | containerd | 처음부터 계속 containerd를 쓰기로 한 명령 |
+| `pull`, `images`, `rmi` | 레지스트리, 이미지 저장소 | containerd가 꺼져 있어도 동작한다. 받은 이미지는 아직 `create`, `run`에 쓸 수 없다 |
+| `version` | containerd | containerd의 버전을 조회한다 |
 | `exec` | containerd | containerd 컨테이너만 대상. `gocker run`으로 만든 컨테이너에는 쓸 수 없다. 이후 `runc exec`로 확장 예정 |
 
-containerd 클라이언트는 `pull`, `images`, `version`, `exec`를 호출할 때만 연결한다. 그래서 runc 기반 명령은 containerd 유무와 무관하다.
+containerd 클라이언트는 `version`, `exec`를 호출할 때만 연결한다. 나머지 명령은 containerd 유무와 무관하다.
 
 ## 5. 디스크 레이아웃
 
@@ -84,6 +92,13 @@ containerd 클라이언트는 `pull`, `images`, `version`, `exec`를 호출할 �
 │   ├── <id>.json              컨테이너 레코드 (이것이 있으면 컨테이너가 존재한다)
 │   ├── <id>.lock              컨테이너 잠금 파일 (레코드가 없어지면 함께 지운다)
 │   └── names.lock             이름 유일성 검사용 잠금 (잡고 있는 동안만 존재)
+├── images/                    ← pkg/image 소유 (OCI Image Layout)
+│   ├── oci-layout             형식 버전
+│   ├── index.json             이미지 이름 → 매니페스트 digest (이것이 있으면 이미지가 존재한다)
+│   ├── blobs/sha256/<digest>  매니페스트, 이미지 설정, 레이어 (여러 이미지가 공유한다)
+│   ├── ingest/                내려받는 중인 파일
+│   ├── content.lock           레이어 사용(공유)과 정리(배타)를 가르는 잠금
+│   └── index.lock             index.json 갱신 잠금
 └── containers/<id>/           ← pkg/bundle 소유 (OCI 번들)
     ├── config.json            OCI 런타임 명세
     ├── rootfs/                아카이브를 푼 루트 파일 시스템
