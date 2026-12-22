@@ -61,7 +61,8 @@ stateDiagram-v2
 | `start` 성공 | `RUNNING`, PID, `startedAt` |
 | `stop`이 종료를 확인 | `STOPPED` |
 | 포그라운드 `run`이 종료 상태를 수거 | `STOPPED`, `exitCode`, `finishedAt` |
-| shim이 종료 상태를 수거 (`run -d`, `create`로 만든 컨테이너) | 위와 같음. 가상 터미널이 있으면 남은 출력을 `container.log`에 모두 옮긴 뒤에 쓴다 |
+| shim이 종료 상태를 수거 (`run -d`, `create`로 만든 컨테이너) | 위와 같음. 남은 출력을 로그에 모두 기록한 뒤에 쓴다 |
+| `--rm`으로 만든 컨테이너가 끝남 | 위와 같이 쓴 뒤, 맡은 프로세스(포그라운드 `run` 또는 shim)가 레코드까지 삭제 |
 | `rm` | 레코드 삭제 (가장 마지막에) |
 | `ps` | 쓰지 않음 |
 
@@ -69,7 +70,8 @@ stateDiagram-v2
 
 - `run -d`로 띄운 컨테이너가 스스로 끝나면 shim이 `STOPPED`와 종료 코드를 기록한다. gocker 명령을 실행하지 않아도 레코드가 맞는다.
 - `stop`이 기록하는 `STOPPED`에는 종료 코드가 없다. 종료 코드는 부모 프로세스가 이어서 채운다. `stop`은 shim이 기록을 마칠 때까지 기다린 뒤 반환한다.
-- `run -d`와 `create`로 만든 컨테이너는 종료 코드가 보이는 순간 `container.log`도 완성되어 있다.
+- `run -d`와 `create`로 만든 컨테이너는 종료 코드가 보이는 순간 로그도 완성되어 있다.
+- `--rm`으로 만든 컨테이너를 `stop`하면, `stop`이 반환했을 때 이미 삭제되어 있다.
 - shim이 강제로 죽은 뒤에 컨테이너가 끝나면 **레코드는 `RUNNING`인 채로 남는다.** `ps -a`는 runc 관측에 따라 `STOPPED`로 보여 준다. 그 컨테이너에 `stop`을 호출하면 신호를 보내지 않고 레코드만 `STOPPED`로 맞춘다.
 - `rm`은 관측한 상태로 판단하므로, 레코드가 `RUNNING`이어도 실제로 끝났으면 `-f` 없이 지울 수 있다.
 
@@ -121,6 +123,7 @@ stateDiagram-v2
 | 포그라운드 `run`을 다른 터미널에서 `stop` | 위 두 규칙과 같다 | 기록 |
 | `run -d`, `create` + `start` | 위 두 규칙과 같다 (`run -d` 자체는 0으로 끝난다) | shim이 기록 |
 | 부모 프로세스가 기록하기 전에 죽은 컨테이너 (강제 종료, 정전 등) | 알 수 없다 | 없음 |
+| 시작하지 않고 `stop`한 컨테이너 | 없다. 사용자의 명령이 실행된 적이 없다 | 없음 |
 
 ## 8. 컨테이너 레코드
 
@@ -140,7 +143,7 @@ stateDiagram-v2
 }
 ```
 
-- `name`, `terminal`(`-t`로 만들었는지), `startedAt`, `finishedAt`, `exitCode`, `stopSignal`(이미지가 지정한 종료 신호)은 값이 없으면 필드 자체가 없다.
+- `name`, `terminal`(`-t`로 만들었는지), `startedAt`, `finishedAt`, `exitCode`, `stopSignal`(이미지가 지정한 종료 신호), `autoRemove`(`--rm`으로 만들었는지)는 값이 없으면 필드 자체가 없다.
 - `finishedAt`과 `exitCode`는 종료를 직접 수거한 프로세스가 함께 남긴다. 하나만 있는 경우는 없다.
 - `command`는 이미지의 Entrypoint까지 합친 전체 명령이다.
 - `image`는 이미지의 전체 이름이다. `--rootfs`로 만들었으면 아카이브의 경로다.
@@ -149,7 +152,7 @@ stateDiagram-v2
 
 ## 9. 컨테이너 참조
 
-`start`, `stop`, `rm`은 ID 대신 이름이나 ID의 앞부분을 받을 수 있다.
+`start`, `stop`, `logs`, `rm`은 ID 대신 이름이나 ID의 앞부분을 받을 수 있다.
 
 | 순서 | 일치 조건 |
 |---|---|
@@ -186,7 +189,7 @@ stateDiagram-v2
 | 프로세스 종료 | `RUNNING` | `stopped` | `STOPPED` |
 | `stop` 호출 | `STOPPED` (`exitCode` 없음) | `stopped` | `STOPPED` |
 
-`-t`로 만든 컨테이너는 shim이 죽을 때 터미널이 끊긴다. 셸처럼 터미널에서 입력을 읽는 프로그램은 그때 함께 끝나서 두 번째 줄로 바로 넘어간다.
+shim이 죽으면 컨테이너의 출력을 받을 곳도 없어진다. 출력이 실패했을 때 끝나는 프로그램이나, `-t`로 만들어 터미널에서 입력을 읽는 셸은 곧 끝나서 두 번째 줄로 넘어간다.
 
 **실행 중 전원이 갑자기 꺼짐**
 

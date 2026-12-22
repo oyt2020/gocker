@@ -11,7 +11,7 @@ Gocker는 **상주 데몬이 없는 CLI**다. 명령 한 번이 프로세스 한
 
 - 컨테이너에 대한 모든 사실은 디스크(`/var/lib/gocker`)와 runc가 가지고 있다. gocker는 메모리에 아무것도 유지하지 않는다.
 - 서로 다른 gocker 프로세스가 같은 컨테이너를 동시에 건드릴 수 있으므로, 파일 잠금으로 직렬화한다.
-- 컨테이너보다 gocker가 먼저 끝나는 경우(`create`, `run -d`)에는 그 뒤의 일을 맡을 프로세스를 컨테이너마다 하나씩 남긴다. 이것이 shim이다. 가상 터미널이 있으면 유지하고, 컨테이너가 끝나면 종료 코드를 기록하고 함께 끝난다.
+- 컨테이너보다 gocker가 먼저 끝나는 경우(`create`, `run -d`)에는 그 뒤의 일을 맡을 프로세스를 컨테이너마다 하나씩 남긴다. 이것이 shim이다. 출력을 로그에 기록하고, 컨테이너가 끝나면 종료 코드를 남기고 함께 끝난다.
 
 ## 2. 구성 요소
 
@@ -28,6 +28,7 @@ flowchart TD
     rt --> runc["pkg/runc<br/>runc CLI 래퍼, 콘솔 소켓"]
     rt --> reaper["pkg/reaper<br/>subreaper + wait4"]
     rt --> shim["pkg/shim<br/>shim 프로세스 띄우기, 생존 확인"]
+    rt --> logs["pkg/logs<br/>컨테이너 로그의 형식"]
     rt --> util["pkg/util<br/>ID 생성과 검증, tar 해제"]
     bundle --> util
     store --> util
@@ -51,6 +52,7 @@ flowchart TD
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 입양한 프로세스에 신호 보내기, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
 | `pkg/shim` | gocker를 shim 프로세스로 다시 실행하고 결과를 받는다. shim 프로세스의 신호 처리를 정한다. shim이 살아 있는지 파일 잠금으로 확인한다 | shim이 컨테이너에 대해 하는 일 (`pkg/runtime`의 `Shim`) |
+| `pkg/logs` | 컨테이너 로그 파일의 형식. 출력에 시각과 출처를 붙여 쓰고, 읽어서 원래 출력으로 되돌린다 | 파일의 위치, 언제까지 읽을지 |
 | `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지나 로컬 아카이브를 rootfs로 푼다 | HTTP 통신, tar 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
 | `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
@@ -64,8 +66,9 @@ flowchart TD
 | [run.go](../pkg/runtime/run.go) | `Run`, 종료 대기, 취소 시 종료 절차, 종료 코드 기록 |
 | [stop.go](../pkg/runtime/stop.go) | `stop`과 종료 확인 보조 함수 |
 | [shim.go](../pkg/runtime/shim.go) | shim 프로세스의 본체(`Shim`), `stop`과 `rm`이 shim을 기다리는 규칙 |
-| [terminal.go](../pkg/runtime/terminal.go) | 가상 터미널의 master 쪽. 컨테이너가 끝날 때까지 출력을 옮긴다. 포그라운드 `run`과 shim이 함께 쓴다 |
-| [resolve.go](../pkg/runtime/resolve.go) | 공개 메서드(`Start`, `Stop`, `Delete`, `Get`)와 컨테이너 참조 해석 |
+| [output.go](../pkg/runtime/output.go) | 컨테이너의 출력(가상 터미널이나 파이프)을 끝날 때까지 읽어 옮긴다. 포그라운드 `run`과 shim이 함께 쓴다 |
+| [logs.go](../pkg/runtime/logs.go) | `Logs`. 로그를 보여 주고, 컨테이너가 끝날 때까지 따라간다 |
+| [resolve.go](../pkg/runtime/resolve.go) | 공개 메서드(`Start`, `Stop`, `Delete`, `Get`, `Logs`)와 컨테이너 참조 해석 |
 | [rollback.go](../pkg/runtime/rollback.go) | 역순 롤백 추적기 |
 | [state.go](../pkg/runtime/state.go) | `store`의 메타데이터와 상태 타입을 별칭으로 노출 |
 
@@ -73,7 +76,7 @@ flowchart TD
 
 - **CLI는 컨테이너에 대해 `runtime`만 안다.** `store`의 타입은 `runtime`이 별칭으로 내보내므로 CLI가 `store`를 직접 import하지 않는다. `pkg/shim`은 숨은 명령 `gocker shim`을 처리하는 데만 쓴다.
 - **`runtime`은 하위 패키지를 인터페이스로 주입받는다.** `NewContainerRuntime(bundle, oci, runc, store, reaper, shim)`에 `nil`을 넘기면 기본 구현을 쓴다. 단위 테스트는 여기에 가짜 runc와 가짜 reaper를 넣고, shim은 별도 프로세스 대신 같은 프로세스 안에서 실행한다.
-- **하위 패키지끼리는 서로를 모른다.** `store`, `bundle`, `oci`, `runc`, `reaper`, `shim`은 `util` 외에 서로를 import하지 않는다. 이들을 엮는 것은 `runtime`뿐이다.
+- **하위 패키지끼리는 서로를 모른다.** `store`, `bundle`, `oci`, `runc`, `reaper`, `shim`, `logs`는 `util` 외에 서로를 import하지 않는다. 이들을 엮는 것은 `runtime`뿐이다.
 - **이미지 쪽은 런타임과 독립적이다.** `pkg/image`와 `pkg/registry`는 `runtime`과 그 하위 패키지를 모르고, `runtime`도 이들을 모른다. 둘을 잇는 것은 CLI다. CLI가 이미지를 찾아 `RootFSSource`로 런타임에 넘기고, 런타임은 그것이 이미지인지 아카이브인지 모른다.
 - **다른 프로세스와 만나는 곳은 셋뿐이다.** runc 바이너리는 `pkg/runc`, containerd 데몬은 `pkg/containerd`, gocker 자신을 다시 실행하는 것은 `pkg/shim`을 통해서만 한다.
 - **네트워크 통신은 `pkg/registry`에만 있다.**
@@ -83,6 +86,7 @@ flowchart TD
 | 명령 | 백엔드 | 비고 |
 |---|---|---|
 | `create`, `start`, `run`, `stop`, `ps`, `rm` | runc | Phase 2에서 새로 구현. containerd가 꺼져 있어도 동작한다 |
+| `logs` | 로그 파일 | runc도 쓰지 않는다. shim이 남긴 파일을 읽기만 한다 |
 | `pull`, `images`, `rmi` | 레지스트리, 이미지 저장소 | containerd가 꺼져 있어도 동작한다. `create`와 `run`도 이 저장소의 이미지를 쓴다 |
 | `version` | containerd | containerd의 버전을 조회한다 |
 | `exec` | containerd | containerd 컨테이너만 대상. `gocker run`으로 만든 컨테이너에는 쓸 수 없다. 이후 `runc exec`로 확장 예정 |
@@ -108,7 +112,7 @@ containerd 클라이언트는 `version`, `exec`를 호출할 때만 연결한다
     ├── config.json            OCI 런타임 명세
     ├── rootfs/                아카이브를 푼 루트 파일 시스템
     ├── container.pid          runc create가 기록한 init 프로세스의 호스트 PID
-    ├── container.log          출력 대상을 지정하지 않았을 때의 stdout/stderr
+    ├── container.log          백그라운드 컨테이너의 출력. 줄마다 시각과 출처가 붙는다 (CRI 로그 형식)
     ├── runc.log               runc 자체의 진단 로그
     ├── shim.log               shim의 에러 로그 (문제가 없으면 비어 있다)
     └── shim.lock              shim이 살아 있는 동안 쥐고 있는 잠금
@@ -153,11 +157,12 @@ sequenceDiagram
 
 | 실행 방식 | 달라지는 점 |
 |---|---|
-| `run --rm` | 반환 직전에 컨테이너를 강제 삭제한다 (runc → 번들 → 레코드) |
+| `run --rm` | 반환 직전에 컨테이너를 삭제한다 (runc → 번들 → 레코드) |
 | `run -t` | 콘솔 소켓으로 PTY master를 받아 컨테이너가 끝날 때까지 쥐고 있는다. 입력과 출력을 복사하는 고루틴이 master와 터미널을 잇는다 |
 | `run -d` | `Adopt`, `runc create`, `Wait`를 shim이 한다. gocker는 시작 후 ID를 출력하고 바로 반환한다 (아래 그림) |
+| `run -d --rm` | 종료 코드를 기록한 뒤 shim이 컨테이너를 삭제한다 |
 | `create` + `start` | `run -d`의 앞부분과 `runc start`를 서로 다른 gocker 프로세스가 나눠서 한다 |
-| `run -d -t`, `create -t` | `run -t`에서 gocker가 하는 일을 shim이 한다. PTY master를 컨테이너가 끝날 때까지 쥐고 출력을 `container.log`로 옮긴다. 입력은 아직 연결하지 않는다 |
+| `run -d -t`, `create -t` | `run -t`에서 gocker가 하는 일을 shim이 한다. PTY master를 컨테이너가 끝날 때까지 쥐고 출력을 로그에 기록한다. 입력은 아직 연결하지 않는다 |
 
 ### 백그라운드 `run -d`
 
@@ -181,9 +186,10 @@ sequenceDiagram
     G->>X: runc start
     G->>S: 레코드 저장 (RUNNING, pid)
     Note over G: ID를 출력하고 끝난다
+    H->>H: 출력을 container.log에 기록
     H->>H: Wait(pid) → 종료 코드 7
     H->>S: 레코드 저장 (STOPPED, exitCode 7)
-    Note over H: 끝나면서 shim.lock이 풀린다
+    Note over H: --rm이면 컨테이너를 삭제한다.<br/>끝나면서 shim.lock이 풀린다
 ```
 
 ## 7. 표준 입출력 연결
@@ -193,12 +199,12 @@ sequenceDiagram
 | `run` (포그라운드) | `/dev/null` | gocker의 stdout/stderr 파일을 그대로 물려준다 |
 | `run -i` (포그라운드) | gocker의 stdin 파일을 그대로 물려준다 | 위와 같음 |
 | `run -t`, `run -it` | PTY (gocker가 stdin을 master로 복사) | PTY (gocker가 master를 stdout으로 복사) |
-| `run -d`, `create` | `/dev/null` | `container.log` |
-| `run -d -t`, `create -t` | PTY (아직 입력하는 쪽이 없다) | PTY (shim이 master를 `container.log`로 복사) |
+| `run -d`, `create` | `/dev/null` | 파이프 둘 (shim이 읽어 `container.log`에 기록) |
+| `run -d -t`, `create -t` | PTY (아직 입력하는 쪽이 없다) | PTY (shim이 master에서 읽어 `container.log`에 기록) |
 
-TTY가 아닌 경로에서는 복사 고루틴을 두지 않고 파일 디스크립터를 직접 물려준다. gocker가 끝나도 컨테이너의 출력이 끊기지 않고, 입력의 끝(EOF)이 자연스럽게 전달된다.
+TTY가 없는 포그라운드에서는 복사 고루틴을 두지 않고 파일 디스크립터를 직접 물려준다. 컨테이너가 사용자의 터미널이나 파이프에 바로 쓰고, 입력의 끝(EOF)도 자연스럽게 전달된다.
 
-TTY가 있는 경로에서는 master를 쥔 프로세스가 출력을 계속 읽어야 한다. 커널은 약 19KB까지만 쌓아 두므로, 읽지 않으면 컨테이너가 출력하다가 멈춘다. 자세한 규칙은 [운영 정책](policies.md)의 1.6에 있다.
+나머지 경로에서는 컨테이너를 맡은 프로세스(gocker 또는 shim)가 출력을 계속 읽어야 한다. 커널은 조금만 쌓아 두므로(PTY 약 19KB, 파이프 64KB), 읽지 않으면 컨테이너가 출력하다가 멈춘다. 자세한 규칙은 [운영 정책](policies.md)의 1.6에 있다.
 
 ## 8. 테스트 구조
 
