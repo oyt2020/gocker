@@ -14,6 +14,7 @@ import (
 	"github.com/oyt2020/gocker/pkg/oci"
 	"github.com/oyt2020/gocker/pkg/reaper"
 	"github.com/oyt2020/gocker/pkg/runc"
+	"github.com/oyt2020/gocker/pkg/shim"
 	"github.com/oyt2020/gocker/pkg/store"
 	"github.com/oyt2020/gocker/pkg/util"
 )
@@ -36,10 +37,6 @@ type CreateOptions struct {
 	StopSignal string       // 중지할 때 먼저 보낼 신호. 비어 있으면 SIGTERM
 	Terminal   bool
 	Hostname   string
-	// Stdout / Stderr 컨테이너 출력 대상. nil이면 non-terminal 모드에서는 container.log로 기록된다.
-	// runc 자식 프로세스에 직접 연결되므로 *os.File을 권장한다 (파이프 복사 고루틴 / FD 상속 데드락 방지).
-	Stdout io.Writer
-	Stderr io.Writer
 }
 
 // ContainerRuntime 컨테이너 라이프사이클 관리 인터페이스 (CLI에 대한 API 경계)
@@ -53,6 +50,8 @@ type ContainerRuntime interface {
 	Delete(ctx context.Context, ref string, force bool) error
 	List(ctx context.Context, all bool) ([]*ContainerMetadata, error)
 	Get(ctx context.Context, ref string) (*ContainerMetadata, error)
+	// Shim : 백그라운드 컨테이너를 맡는 shim 프로세스의 본체 (shim.go). 사용자가 부르는 기능이 아니다.
+	Shim(ctx context.Context, id string, ready func(error) error) error
 }
 
 type runcRuntime struct {
@@ -61,14 +60,17 @@ type runcRuntime struct {
 	runcClient  runc.RuncClient
 	store       store.ContainerStore
 	reaper      reaper.Reaper
+	shims       shim.Launcher
 
 	stopPollInterval  time.Duration // stop에서 종료 여부를 확인하는 주기
 	killWaitTimeout   time.Duration // SIGKILL 이후 프로세스가 실제로 사라지기를 기다리는 최대 시간
 	cancelStopTimeout time.Duration // 포그라운드 실행이 취소되었을 때 SIGTERM 이후 종료를 기다리는 시간
+	shimStopTimeout   time.Duration // shim이 종료 요청을 받았을 때 SIGTERM 이후 컨테이너의 종료를 기다리는 시간
+	shimExitTimeout   time.Duration // 컨테이너가 끝난 뒤 shim이 종료 코드를 기록하고 끝나기를 기다리는 최대 시간
 }
 
 // NewContainerRuntime : ContainerRuntime 생성 (nil 인자는 기본 구현 사용)
-func NewContainerRuntime(bm bundle.BundleManager, sb oci.SpecBuilder, rc runc.RuncClient, st store.ContainerStore, rp reaper.Reaper) ContainerRuntime {
+func NewContainerRuntime(bm bundle.BundleManager, sb oci.SpecBuilder, rc runc.RuncClient, st store.ContainerStore, rp reaper.Reaper, sl shim.Launcher) ContainerRuntime {
 	if bm == nil {
 		bm = bundle.NewBundleManager(nil)
 	}
@@ -84,16 +86,22 @@ func NewContainerRuntime(bm bundle.BundleManager, sb oci.SpecBuilder, rc runc.Ru
 	if rp == nil {
 		rp = reaper.New()
 	}
+	if sl == nil {
+		sl = shim.New()
+	}
 	return &runcRuntime{
 		bundleMgr:   bm,
 		specBuilder: sb,
 		runcClient:  rc,
 		store:       st,
 		reaper:      rp,
+		shims:       sl,
 
 		stopPollInterval:  defaultStopPollInterval,
 		killWaitTimeout:   defaultKillWaitTimeout,
 		cancelStopTimeout: defaultCancelStopTimeout,
+		shimStopTimeout:   defaultStopTimeout,
+		shimExitTimeout:   defaultShimExitTimeout,
 	}
 }
 
@@ -118,12 +126,13 @@ func newMetadata(id string, opts CreateOptions, bundlePath string) *ContainerMet
 		Image:      opts.Image,
 		Command:    opts.Command,
 		BundlePath: bundlePath,
+		Terminal:   opts.Terminal,
 		State:      StateCreated,
 		StopSignal: opts.StopSignal,
 	}
 }
 
-// Create : `runc create` 명령어 실행 + 번들 디렉터리, config.json 준비
+// Create : 컨테이너를 만들고 shim에 맡긴다. 컨테이너는 gocker보다 오래 살고, 출력은 container.log로 간다.
 func (r *runcRuntime) Create(ctx context.Context, opts CreateOptions) (*ContainerMetadata, error) {
 	id, err := ensureID(opts.ID)
 	if err != nil {
@@ -131,18 +140,15 @@ func (r *runcRuntime) Create(ctx context.Context, opts CreateOptions) (*Containe
 	}
 	opts.ID = id
 
-	meta, master, err := r.create(ctx, opts, nil)
-	if err != nil {
-		return nil, err
-	}
-	if master != nil {
-		// gocker는 데몬이 없으므로 master를 유지하지 않는다: 여기서 닫혀 이후 start는 실패한다(의도된 동작)
-		_ = master.Close()
-	}
-	return meta, nil
+	return r.create(ctx, opts, func() error {
+		return r.shims.Launch(ctx, id, r.bundleMgr.Layout().ShimLogPath(id))
+	})
 }
 
 // create : 컨테이너를 CREATED 상태까지 만든다 (opts.ID는 이미 할당되어 있어야 한다).
+//
+// 마지막 단계인 `runc create`는 launch가 실행한다. 실행한 프로세스가 컨테이너의 부모가 되어 종료 코드를 받으므로,
+// 포그라운드 run은 gocker가 직접 하고(createForeground) 나머지는 shim에 맡긴다(Create).
 //
 // 순서는 "레코드 → 번들 → runc" 이고 롤백은 그 역순이다. 레코드를 가장 먼저 쓰기 때문에 도중에 프로세스가
 // 죽어도 컨테이너가 목록에 보이고 rm으로 정리할 수 있다 (Delete는 없는 번들/runc 컨테이너를 허용한다).
@@ -150,24 +156,19 @@ func (r *runcRuntime) Create(ctx context.Context, opts CreateOptions) (*Containe
 //
 // 롤백 자체가 실패하면 그 에러도 함께 반환한다. 이때 롤백은 실패한 지점에서 멈추므로 레코드가 남고,
 // 남은 리소스는 rm으로 다시 정리할 수 있다.
-//
-// terminal 모드에서는 PTY master를 함께 반환하며 소유권(닫을 책임)은 호출자에게 있다.
-//
-// stdin이 nil이 아니면 (terminal 모드가 아닐 때) 컨테이너 프로세스의 표준 입력으로 직접 연결한다.
-// 복사 고루틴 없이 fd를 그대로 물려주므로, 입력의 끝(EOF)은 쓰는 쪽이 닫을 때 컨테이너에 자연스럽게 전달된다.
-func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.File) (meta *ContainerMetadata, master *os.File, err error) {
+func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, launch func() error) (meta *ContainerMetadata, err error) {
 	id := opts.ID
 
 	unlock, err := r.store.Lock(id)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer unlock()
 
 	if _, err := r.store.Get(id); err == nil {
-		return nil, nil, fmt.Errorf("container %q already exists", id)
+		return nil, fmt.Errorf("container %q already exists", id)
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return nil, nil, err
+		return nil, err
 	}
 
 	rollback := NewRollbackTracker()
@@ -181,7 +182,7 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 	// 1. 메타데이터 레코드 저장 (컨테이너의 존재와 이름을 선언)
 	meta = newMetadata(id, opts, r.bundleMgr.Layout().BundleDir(id))
 	if err := r.reserve(meta); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	rollback.Add(func() error {
 		return r.store.Delete(id)
@@ -190,7 +191,7 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 	// 2. 번들 디렉터리 생성 및 rootfs 해제
 	b, err := r.bundleMgr.Create(ctx, id, opts.RootFS)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create bundle: %w", err)
+		return nil, fmt.Errorf("create bundle: %w", err)
 	}
 	rollback.Add(func() error {
 		return r.bundleMgr.Delete(id)
@@ -206,37 +207,69 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 		RootFS:   bundle.RootFSDirName,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("build oci spec: %w", err)
+		return nil, fmt.Errorf("build oci spec: %w", err)
 	}
 	if err := r.specBuilder.SaveToFile(spec, b.ConfigPath); err != nil {
-		return nil, nil, fmt.Errorf("save config.json: %w", err)
+		return nil, fmt.Errorf("save config.json: %w", err)
 	}
 
-	// 4. I/O 옵션 준비
-	ioOpts := &runc.IOOption{RuncLogPath: b.RuncLogPath}
+	// 4. runc 컨테이너 생성. 도중에 중단되면 만들다 만 컨테이너가 남을 수 있으므로 롤백은 실행하기 전에 등록한다.
+	rollback.Add(func() error {
+		return r.deleteRunc(context.Background(), id, true)
+	})
+	if err := launch(); err != nil {
+		return nil, err
+	}
+
+	// Success: 롤백 함수 제거
+	rollback.Commit()
+	return meta, nil
+}
+
+// processIO 컨테이너 프로세스의 표준 입출력
+type processIO struct {
+	terminal bool      // PTY를 할당한다. 이때 아래 셋은 쓰지 않고, 호출자가 PTY master로 입출력한다.
+	stdin    *os.File  // nil이면 /dev/null
+	stdout   io.Writer // nil이면 container.log
+	stderr   io.Writer // nil이면 container.log
+}
+
+// containerProcess 만들어진 컨테이너의 init 프로세스. 이것을 만든 gocker 프로세스(포그라운드 run 또는 shim)가 끝까지 맡는다.
+type containerProcess struct {
+	pid    int
+	master *os.File // terminal 모드의 PTY master (아니면 nil). 닫을 책임은 맡은 쪽에 있다.
+}
+
+// runcCreate : 준비된 번들로 `runc create`를 실행한다. 이 함수를 부른 프로세스가 컨테이너의 부모가 되려면
+// 먼저 reaper.Adopt를 불러야 한다.
+//
+// 실패해도 runc 컨테이너가 남아 있을 수 있다 (master를 받지 못한 경우 등). 치우는 것은 create의 롤백이 맡는다.
+func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) (proc containerProcess, err error) {
+	layout := r.bundleMgr.Layout()
+
+	ioOpts := &runc.IOOption{RuncLogPath: layout.RuncLogPath(id)}
 	var console runc.Console
-	if opts.Terminal {
+	if pio.terminal {
 		// Terminal (PTY) mode: master fd 수신 절차는 runc 계층(Console)이 맡는다.
 		// Close는 어떤 반환 경로에서든 안전하며, 넘겨받지 못한 master가 있으면 함께 회수한다.
 		console, err = r.runcClient.NewConsole()
 		if err != nil {
-			return nil, nil, fmt.Errorf("create console: %w", err)
+			return proc, fmt.Errorf("create console: %w", err)
 		}
 		defer console.Close()
 		ioOpts.ConsoleSocket = console.Path()
 	} else {
-		// Non-terminal mode: 입력은 지정된 경우에만 연결 (없으면 runc가 /dev/null을 물려준다).
+		// Non-terminal mode: fd를 컨테이너에 그대로 물려준다. 복사하는 고루틴이 없으므로 입력의 끝(EOF)도 자연스럽게 전달된다.
 		// nil *os.File을 인터페이스에 그대로 넣으면 "nil이 아닌 인터페이스"가 되므로 반드시 nil 검사 후 대입한다.
-		if stdin != nil {
-			ioOpts.Stdin = stdin
+		if pio.stdin != nil {
+			ioOpts.Stdin = pio.stdin
 		}
-		// 출력 대상이 지정되지 않으면 container.log 파일로 기록
-		ioOpts.Stdout = opts.Stdout
-		ioOpts.Stderr = opts.Stderr
+		ioOpts.Stdout = pio.stdout
+		ioOpts.Stderr = pio.stderr
 		if ioOpts.Stdout == nil || ioOpts.Stderr == nil {
-			lf, err := os.OpenFile(b.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+			lf, err := os.OpenFile(layout.LogFilePath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 			if err != nil {
-				return nil, nil, fmt.Errorf("open container log file: %w", err)
+				return proc, fmt.Errorf("open container log file: %w", err)
 			}
 			defer lf.Close()
 			if ioOpts.Stdout == nil {
@@ -248,26 +281,29 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 		}
 	}
 
-	// 5. `runc create` 호출
-	if err := r.runcClient.Create(ctx, id, b.Path, b.PidFilePath, ioOpts); err != nil {
-		return nil, nil, fmt.Errorf("runc create: %w", err)
+	if err := r.runcClient.Create(ctx, id, layout.BundleDir(id), layout.PidFilePath(id), ioOpts); err != nil {
+		return proc, fmt.Errorf("runc create: %w", err)
 	}
-	// runc create 성공 직후 롤백 등록: 이후 어떤 실패 경로에서도 runc 컨테이너가 고아로 남지 않도록 한다.
-	rollback.Add(func() error {
-		return r.runcClient.Delete(context.Background(), id, true)
-	})
+	// 종료를 기다릴 PID는 지금 읽어 둔다. create가 끝나면 다른 gocker가 번들을 지울 수 있다.
+	if proc.pid, err = r.initPid(id); err != nil {
+		return proc, fmt.Errorf("find container process: %w", err)
+	}
 
-	// 6. terminal 모드: runc가 보낸 PTY master 수신
+	// terminal 모드: runc가 보낸 PTY master 수신
 	if console != nil {
-		master, err = console.WaitMaster(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("receive pty master: %w", err)
+		if proc.master, err = console.WaitMaster(ctx); err != nil {
+			return proc, fmt.Errorf("receive pty master: %w", err)
 		}
 	}
+	return proc, nil
+}
 
-	// Success: 롤백 함수 제거
-	rollback.Commit()
-	return meta, master, nil
+// deleteRunc : runc 컨테이너를 삭제한다. 이미 없는 것은 정상으로 본다.
+func (r *runcRuntime) deleteRunc(ctx context.Context, id string, force bool) error {
+	if err := r.runcClient.Delete(ctx, id, force); err != nil && !errors.Is(err, runc.ErrNotFound) {
+		return fmt.Errorf("delete runc container: %w", err)
+	}
+	return nil
 }
 
 // reserve : 새 컨테이너의 레코드를 기록한다.
@@ -321,6 +357,8 @@ func (r *runcRuntime) start(ctx context.Context, id string) error {
 		return fmt.Errorf("container %q cannot be started from %s state", id, meta.State)
 	}
 
+	// 곧바로 끝나는 컨테이너에서도 시작 시각이 종료 시각보다 늦지 않도록 runc start 전에 잰다
+	startedAt := time.Now().UTC()
 	if err := r.runcClient.Start(ctx, id); err != nil {
 		return fmt.Errorf("runc start: %w", err)
 	}
@@ -332,6 +370,7 @@ func (r *runcRuntime) start(ctx context.Context, id string) error {
 		return err
 	}
 	meta.Pid = pid
+	meta.StartedAt = startedAt
 	return r.store.Put(meta)
 }
 
@@ -355,13 +394,13 @@ func (r *runcRuntime) initPid(id string) (int, error) {
 //
 // 반대로 어느 단계든 "없어서"가 아닌 이유로 실패하면 거기서 멈추고 에러를 반환한다. 치우지 못한 리소스를 두고
 // 다음 단계로 넘어가면, 살아 있는 runc 컨테이너를 가리키던 번들과 레코드가 사라져 다시 정리할 수 없게 된다.
+//
+// 컨테이너를 맡은 shim이 있으면 끝날 때까지 기다린다 (endContainer).
 func (r *runcRuntime) remove(ctx context.Context, id string, force bool) error {
-	unlock, err := r.store.Lock(id)
-	if err != nil {
-		return fmt.Errorf("get container %q: %w", id, err)
-	}
-	defer unlock() // 레코드가 지워졌으면 잠금 파일도 함께 정리된다
+	return r.endContainer(ctx, id, func() error { return r.removeLocked(ctx, id, force) })
+}
 
+func (r *runcRuntime) removeLocked(ctx context.Context, id string, force bool) error {
 	meta, err := r.get(ctx, id)
 	if err != nil {
 		return fmt.Errorf("get container %q: %w", id, err)
@@ -372,8 +411,8 @@ func (r *runcRuntime) remove(ctx context.Context, id string, force bool) error {
 	}
 
 	// runc 리소스 제거 (이미 없는 것만 정상으로 본다)
-	if err := r.runcClient.Delete(ctx, id, force); err != nil && !errors.Is(err, runc.ErrNotFound) {
-		return fmt.Errorf("delete runc container: %w", err)
+	if err := r.deleteRunc(ctx, id, force); err != nil {
+		return err
 	}
 
 	// 번들 디렉터리 제거

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	ctd "github.com/oyt2020/gocker/pkg/containerd"
 	"github.com/oyt2020/gocker/pkg/runtime"
+	"github.com/oyt2020/gocker/pkg/shim"
 )
 
 type mockRuntime struct {
@@ -100,6 +102,10 @@ func (m *mockRuntime) Get(ctx context.Context, id string) (*runtime.ContainerMet
 	return nil, fmt.Errorf("container %q not found", id)
 }
 
+func (m *mockRuntime) Shim(ctx context.Context, id string, ready func(error) error) error {
+	return fmt.Errorf("the shim must not run in this test")
+}
+
 func TestDispatcher_UnknownAndHelp(t *testing.T) {
 	rt := &mockRuntime{}
 	d := NewDispatcher(rt, localImages(), nil)
@@ -167,6 +173,20 @@ func TestDispatcher_PsAndLifecycle(t *testing.T) {
 	}
 	if len(rt.deletedIDs) != 1 || rt.deletedIDs[0] != "test-box" {
 		t.Fatalf("expected rm target test-box, got %v", rt.deletedIDs)
+	}
+}
+
+// shim은 gocker가 내부에서만 쓰는 명령이다: 직접 실행하면 거부하고, 도움말에도 나오지 않는다
+func TestDispatcher_ShimIsInternal(t *testing.T) {
+	d := NewDispatcher(&mockRuntime{}, localImages(), nil)
+	for _, args := range [][]string{{"shim"}, {"shim", "aaaaaaaaaaaa"}} {
+		if err := d.Execute(context.Background(), args); !errors.Is(err, shim.ErrNotLaunched) {
+			t.Errorf("%v error = %v, want ErrNotLaunched", args, err)
+		}
+	}
+	usage := captureStdout(t, func() { _ = d.Execute(context.Background(), []string{"help"}) })
+	if strings.Contains(usage, "shim") {
+		t.Errorf("the shim command must stay out of the usage text")
 	}
 }
 

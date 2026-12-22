@@ -50,7 +50,7 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 		*interactive = true
 	}
 
-	// gocker는 데몬이 없어, 백그라운드 컨테이너가 끝난 뒤 그것을 삭제해 줄 프로세스가 없다
+	// 백그라운드 컨테이너가 끝난 뒤의 삭제는 shim이 맡아야 하는데 아직 구현하지 않았다
 	if *detach && *rm {
 		return fmt.Errorf("-d와 --rm은 함께 사용할 수 없습니다 (백그라운드 컨테이너는 종료 후 'gocker rm'으로 삭제하세요)")
 	}
@@ -86,8 +86,8 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	//   - 표준 입력: TTY(-t)면 키 입력을 전달하기 위해 항상 연결하고, TTY가 아니면 -i를 준 경우에만 연결한다
 	//     (예: echo x | gocker run -i alpine cat). 연결하지 않으면 컨테이너의 stdin은 /dev/null이다.
 	if !*detach {
-		opts.CreateOptions.Stdout = os.Stdout
-		opts.CreateOptions.Stderr = os.Stderr
+		opts.Stdout = os.Stdout
+		opts.Stderr = os.Stderr
 		if *tty || *interactive {
 			opts.Stdin = os.Stdin
 		}

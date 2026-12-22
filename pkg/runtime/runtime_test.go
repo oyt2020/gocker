@@ -296,13 +296,42 @@ func (f *fakeRunc) Run(ctx context.Context, id, bundleDir, pidFile string, ioOpt
 	return nil
 }
 
+// fakeLauncher : 별도 프로세스 대신 같은 프로세스 안에서 shim을 실행하는 shim.Launcher.
+//
+// 기본은 컨테이너를 만드는 단계만 실행한다. 그 뒤의 일을 하지 않으므로 컨테이너를 만든 직후 강제로 죽은 shim과 같고,
+// 종료 코드와 무관한 테스트가 shim이 레코드를 쓰는 시점을 신경 쓰지 않아도 된다.
+// alive를 만들어 두면 실제 shim처럼 컨테이너가 끝날 때까지 남아 종료 코드를 기록한다.
+type fakeLauncher struct {
+	rt    *runcRuntime    // shim 프로세스 쪽의 런타임. gocker 쪽과 저장소와 runc는 같고 reaper가 다르다.
+	alive chan error      // Shim이 반환한 값이 들어온다
+	ctx   context.Context // 취소하면 shim이 SIGTERM을 받은 것과 같다
+	wg    sync.WaitGroup  // 실행 중인 Shim
+}
+
+func (f *fakeLauncher) Launch(ctx context.Context, id, logPath string) error {
+	if f.alive == nil {
+		_, err := f.rt.shimCreate(ctx, id)
+		return err
+	}
+	ready := make(chan error, 1)
+	f.wg.Go(func() {
+		f.alive <- f.rt.Shim(f.ctx, id, func(result error) error {
+			ready <- result
+			return nil
+		})
+	})
+	return <-ready
+}
+
 type testEnv struct {
-	rt     ContainerRuntime
-	runc   *fakeRunc
-	reaper *fakeReaper
-	bundle bundle.BundleManager
-	store  store.ContainerStore
-	layout *bundle.Layout
+	rt         ContainerRuntime
+	runc       *fakeRunc
+	reaper     *fakeReaper // gocker 쪽
+	shims      *fakeLauncher
+	shimReaper *fakeReaper // shim 쪽
+	bundle     bundle.BundleManager
+	store      store.ContainerStore
+	layout     *bundle.Layout
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -311,14 +340,20 @@ func newTestEnv(t *testing.T) *testEnv {
 	bm := bundle.NewBundleManager(layout)
 	st := store.NewFileStore(layout.StateDir())
 	fr := newFakeRunc()
-	rp := &fakeReaper{}
+	rp, shimRp := &fakeReaper{}, &fakeReaper{}
+	shims := &fakeLauncher{
+		rt:  NewContainerRuntime(bm, nil, fr, st, shimRp, nil).(*runcRuntime),
+		ctx: context.Background(),
+	}
 	return &testEnv{
-		rt:     NewContainerRuntime(bm, nil, fr, st, rp),
-		runc:   fr,
-		reaper: rp,
-		bundle: bm,
-		store:  st,
-		layout: layout,
+		rt:         NewContainerRuntime(bm, nil, fr, st, rp, shims),
+		runc:       fr,
+		reaper:     rp,
+		shims:      shims,
+		shimReaper: shimRp,
+		bundle:     bm,
+		store:      st,
+		layout:     layout,
 	}
 }
 
@@ -426,7 +461,7 @@ func TestCreate_MasterReceiveFailureRollsBackRuncContainer(t *testing.T) {
 	}
 }
 
-// create -t 는 데몬이 없으므로 master를 유지하지 않는다 (이후 start는 실패하는 것이 의도된 동작)
+// create -t: shim이 아직 master를 유지하지 않는다 (이후 start는 실패한다. 알려진 한계)
 func TestCreate_TerminalDoesNotKeepMaster(t *testing.T) {
 	e := newTestEnv(t)
 
@@ -454,7 +489,8 @@ func TestRun_TerminalCopiesOutputAndRemoves(t *testing.T) {
 	defer cancel()
 
 	res, err := e.rt.Run(ctx, RunOptions{
-		CreateOptions: CreateOptions{Terminal: true, Stdout: &out},
+		CreateOptions: CreateOptions{Terminal: true},
+		Stdout:        &out,
 		Remove:        true,
 	})
 	if err != nil {
@@ -502,6 +538,12 @@ func TestRun_ForegroundReturnsAndRecordsExitCode(t *testing.T) {
 	if stored.ExitCode == nil || *stored.ExitCode != 7 {
 		t.Fatalf("exit code must be recorded, got %v", stored.ExitCode)
 	}
+	if stored.StartedAt.IsZero() || stored.FinishedAt.Before(stored.StartedAt) {
+		t.Fatalf("start and finish times must be recorded in order: %s, %s", stored.StartedAt, stored.FinishedAt)
+	}
+	if e.shimReaper.adoptCount() != 0 {
+		t.Fatalf("foreground run must not use a shim")
+	}
 }
 
 func TestRun_TerminalReturnsExitCode(t *testing.T) {
@@ -524,7 +566,7 @@ func TestRun_TerminalReturnsExitCode(t *testing.T) {
 	e.assertNoTrace(t, res.ID) // --rm: 종료 코드 기록 후 삭제까지 완료
 }
 
-// detach: gocker가 먼저 종료하므로 입양도 wait도 하지 않는다 (종료 코드는 수거되지 않음)
+// detach: gocker는 입양도 wait도 하지 않고 바로 반환한다. 그 일은 shim이 맡는다.
 func TestRun_DetachDoesNotWait(t *testing.T) {
 	e := newTestEnv(t)
 	e.reaper.exitCode = 7
@@ -539,10 +581,10 @@ func TestRun_DetachDoesNotWait(t *testing.T) {
 	if e.reaper.adoptCount() != 0 || len(e.reaper.waited) != 0 {
 		t.Fatalf("detached run must not adopt/wait (adopted=%d, waited=%v)", e.reaper.adoptCount(), e.reaper.waited)
 	}
-	stored, err := e.store.Get(res.ID)
-	if err != nil || stored.ExitCode != nil {
-		t.Fatalf("detached container must have no recorded exit code: %+v, %v", stored, err)
+	if e.shimReaper.adoptCount() != 1 {
+		t.Fatalf("the shim must adopt the container, adopted=%d", e.shimReaper.adoptCount())
 	}
+	e.assertStored(t, res.ID, StateRunning)
 }
 
 // cancelEnv : 포그라운드 run이 취소되는 상황을 위한 환경. 컨테이너는 실행 중으로 남고(Wait가 반환하지 않음),
@@ -1423,4 +1465,179 @@ func TestCreate_ProcessSettingsReachConfig(t *testing.T) {
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0600 {
 		t.Errorf("config.json must be readable by root only (info=%v, err=%v)", fi, err)
 	}
+}
+
+// liveShimEnv : 컨테이너가 끝날 때까지 shim이 살아 있는 환경. 컨테이너는 start 후 실행 중으로 남고,
+// 신호나 삭제로 끝나면 exitCodes에 정한 종료 코드로 shim의 Wait가 풀린다.
+func liveShimEnv(t *testing.T, exitCodes map[string]int) *testEnv {
+	t.Helper()
+	e := newTestEnv(t)
+	for _, rt := range []*runcRuntime{e.rt.(*runcRuntime), e.shims.rt} {
+		rt.stopPollInterval = 5 * time.Millisecond
+		rt.killWaitTimeout = 100 * time.Millisecond
+		rt.shimStopTimeout = 50 * time.Millisecond
+	}
+	e.shims.alive = make(chan error, 1)
+	e.runc.keepRunning = true
+	e.shimReaper.keepRunning()
+	e.runc.onStopped = func(signal string) { e.shimReaper.release(exitCodes[signal]) }
+	t.Cleanup(func() { // 임시 디렉터리가 지워지기 전에 shim이 마지막 기록을 마치게 한다
+		e.shimReaper.release(0)
+		e.shims.wg.Wait()
+	})
+	return e
+}
+
+func (e *testEnv) runDetached(t *testing.T) string {
+	t.Helper()
+	res, err := e.rt.Run(context.Background(), RunOptions{Detach: true})
+	if err != nil {
+		t.Fatalf("run -d: %v", err)
+	}
+	return res.ID
+}
+
+func (e *testEnv) waitShim(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-e.shims.alive:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("shim did not end")
+		return nil
+	}
+}
+
+func (e *testEnv) assertExitCode(t *testing.T, id string, want int) {
+	t.Helper()
+	stored, err := e.store.Get(id)
+	if err != nil {
+		t.Fatalf("get record: %v", err)
+	}
+	if stored.State != StateStopped || stored.ExitCode == nil || *stored.ExitCode != want {
+		t.Fatalf("record = %s with exit code %v, want STOPPED with %d", stored.State, stored.ExitCode, want)
+	}
+}
+
+// 백그라운드 컨테이너가 스스로 끝나면, gocker가 이미 끝난 뒤라도 shim이 종료 코드와 시각을 기록한다
+func TestShim_RecordsExitOfDetachedContainer(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	adoptedBeforeCreate := -1
+	e.runc.onCreate = func() { adoptedBeforeCreate = e.shimReaper.adoptCount() }
+
+	id := e.runDetached(t)
+	if adoptedBeforeCreate != 1 {
+		t.Fatalf("the shim must become a subreaper before runc create (adopt count = %d)", adoptedBeforeCreate)
+	}
+	e.assertStored(t, id, StateRunning)
+
+	e.shimReaper.release(7)
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	e.assertExitCode(t, id, 7)
+	stored, _ := e.store.Get(id)
+	if stored.StartedAt.IsZero() || stored.FinishedAt.Before(stored.StartedAt) {
+		t.Fatalf("start and finish times must be recorded in order: %s, %s", stored.StartedAt, stored.FinishedAt)
+	}
+	assertEvents(t, e) // 스스로 끝난 컨테이너에는 신호를 보내지 않는다
+}
+
+// 컨테이너를 만들지 못하면 원인을 gocker에 알리고 끝난다. gocker는 흔적을 남기지 않는다.
+func TestShim_CreateFailureIsReported(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	boom := errors.New("no such file or directory")
+	e.runc.createErr = boom
+	const id = "abcdef012345"
+
+	if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id}); !errors.Is(err, boom) {
+		t.Fatalf("create error = %v, want the shim's failure", err)
+	}
+	if err := e.waitShim(t); !errors.Is(err, boom) {
+		t.Fatalf("shim error = %v, want the failure", err)
+	}
+	e.assertNoTrace(t, id)
+}
+
+// 결과를 알리기 전에 gocker가 죽으면 맡을 이유가 없는 runc 컨테이너를 지우고 끝난다. 남은 레코드와 번들은 rm으로 정리된다.
+func TestShim_GockerDiedBeforeReady(t *testing.T) {
+	e := newTestEnv(t)
+	meta, err := e.rt.Create(context.Background(), CreateOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	broken := errors.New("broken pipe")
+	err = e.shims.rt.Shim(context.Background(), meta.ID, func(error) error { return broken })
+	if !errors.Is(err, broken) {
+		t.Fatalf("shim error = %v, want the report failure", err)
+	}
+	assertEvents(t, e, "delete")
+	if err := e.rt.Delete(context.Background(), meta.ID, false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	e.assertNoTrace(t, meta.ID)
+}
+
+// shim이 SIGTERM을 받으면(시스템 종료 등) 컨테이너를 stop과 같은 절차로 끝내고 종료 코드를 기록한다
+func TestShim_TerminationStopsContainer(t *testing.T) {
+	e := liveShimEnv(t, map[string]int{"SIGKILL": 137})
+	e.runc.ignoreSignals = map[string]bool{"SIGTERM": true}
+	ctx, terminate := context.WithCancel(context.Background())
+	defer terminate()
+	e.shims.ctx = ctx
+
+	id := e.runDetached(t)
+	terminate()
+	if err := e.waitShim(t); err != nil {
+		t.Fatalf("shim: %v", err)
+	}
+	assertEvents(t, e, "kill:SIGTERM", "kill:SIGKILL")
+	e.assertExitCode(t, id, 137)
+}
+
+// stop은 shim이 종료 코드를 기록한 뒤에 반환한다
+func TestStop_ReturnsAfterShimRecordsExitCode(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.onStopped = func(string) { // 컨테이너가 끝난 것을 shim이 조금 늦게 알아챈다
+		time.AfterFunc(100*time.Millisecond, func() { e.shimReaper.release(143) })
+	}
+	id := e.runDetached(t)
+
+	if err := e.rt.Stop(context.Background(), id, time.Second); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	e.assertExitCode(t, id, 143)
+}
+
+// rm -f는 shim까지 끝난 뒤에 반환한다. 늦게 끝난 shim이 잠금 파일을 되살리지 않는다.
+func TestDelete_ReturnsAfterShimEnds(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	id := e.runDetached(t)
+	time.AfterFunc(100*time.Millisecond, func() { e.shimReaper.release(137) }) // runc delete -f로 죽은 프로세스
+
+	if err := e.rt.Delete(context.Background(), id, true); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	select {
+	case err := <-e.shims.alive:
+		if err != nil {
+			t.Fatalf("shim: %v", err)
+		}
+	default:
+		t.Fatalf("Delete returned while the shim was still running")
+	}
+	e.assertNoTrace(t, id)
+}
+
+// shim이 끝나지 않으면 무한정 기다리지 않고 알린다. 컨테이너가 중지된 사실은 기록되어 있다.
+func TestStop_StuckShimIsReported(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.rt.(*runcRuntime).shimExitTimeout = 50 * time.Millisecond
+	e.runc.onStopped = nil // shim이 컨테이너의 종료를 알아채지 못한다
+	id := e.runDetached(t)
+
+	if err := e.rt.Stop(context.Background(), id, time.Second); err == nil {
+		t.Fatalf("expected an error when the shim does not end")
+	}
+	e.assertStored(t, id, StateStopped)
 }

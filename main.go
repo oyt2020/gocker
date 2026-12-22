@@ -25,7 +25,7 @@ func main() {
 	context.AfterFunc(ctx, stopSignals)
 
 	// 1. Phase 2 OCI / runc 기반 독립 런타임 초기화
-	rt := runtime.NewContainerRuntime(nil, nil, nil, nil, nil)
+	rt := runtime.NewContainerRuntime(nil, nil, nil, nil, nil, nil)
 
 	// 2. 이미지 저장소와 레지스트리 클라이언트 (containerd를 쓰지 않는다)
 	images := image.NewManager(image.NewStore(bundle.NewLayout("").ImagesDir()), registry.NewClient(nil))

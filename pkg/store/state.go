@@ -47,10 +47,15 @@ type ContainerMetadata struct {
 	Image      string         `json:"image"`
 	Command    []string       `json:"command"`
 	BundlePath string         `json:"bundlePath"`
+	Terminal   bool           `json:"terminal,omitempty"` // 가상 터미널(TTY)을 할당했는지
 	State      ContainerState `json:"state"`
 	Pid        int            `json:"pid"`
-	ExitCode   *int           `json:"exitCode,omitempty"`
-	StopSignal string         `json:"stopSignal,omitempty"` // 이미지가 지정한 종료 신호. 비어 있으면 DefaultStopSignal
+	StartedAt  time.Time      `json:"startedAt,omitzero"`
+	// FinishedAt / ExitCode 컨테이너의 종료를 직접 수거한 프로세스(포그라운드 run 또는 shim)가 함께 남긴다.
+	// 그 프로세스가 먼저 죽었으면 STOPPED여도 비어 있다.
+	FinishedAt time.Time `json:"finishedAt,omitzero"`
+	ExitCode   *int      `json:"exitCode,omitempty"`
+	StopSignal string    `json:"stopSignal,omitempty"` // 이미지가 지정한 종료 신호. 비어 있으면 DefaultStopSignal
 }
 
 // DefaultStopSignal 이미지가 지정하지 않았을 때 컨테이너를 중지하려고 먼저 보내는 신호

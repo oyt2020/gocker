@@ -9,6 +9,7 @@ import (
 	ctd "github.com/oyt2020/gocker/pkg/containerd"
 	"github.com/oyt2020/gocker/pkg/image"
 	"github.com/oyt2020/gocker/pkg/runtime"
+	"github.com/oyt2020/gocker/pkg/shim"
 )
 
 // Dispatcher CLI 서브커맨드 라우터
@@ -73,6 +74,8 @@ func (d *Dispatcher) dispatch(ctx context.Context, args []string) error {
 		return d.handleImages(ctx, cmdArgs)
 	case "version":
 		return d.handleVersion(ctx, cmdArgs)
+	case shim.Command: // gocker가 내부에서만 쓰는 명령이라 도움말에 넣지 않는다
+		return d.handleShim(ctx, cmdArgs)
 	case "-h", "--help", "help":
 		d.printUsage()
 		return nil
