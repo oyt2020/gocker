@@ -34,7 +34,7 @@ flowchart TD
     img --> util
     reg --> regsrv(["공개 레지스트리"])
     runc --> runcbin(["runc 바이너리"])
-    shim -. "gocker shim &lt;id&gt;로 다시 실행" .-> main
+    shim -. 같은 실행 파일을 다시 실행 .-> main
     ctd --> ctdd(["containerd 데몬"])
 ```
 
