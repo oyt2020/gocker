@@ -639,7 +639,7 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 | Ctrl+C 뒤 유예 시간(2초) 중에 한 번 더 Ctrl+C | gocker가 즉시 끝나고 컨테이너가 남을 수 있다 |
 | 알 수 없는 이미지 이름 | 명령으로 해석되어 "실행 파일을 찾을 수 없음" 에러가 난다 |
 | `-ti`, `-aq` 같은 묶은 플래그 | 지원하지 않는다 |
-| rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 아카이브 안의 심볼릭 링크를 거쳐 대상 디렉터리 밖에 쓰는 것을 막지 못한다 |
+| rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 컨테이너 프로세스가 root로 실행되고 user namespace와 seccomp가 없다 |
 | `exec` | containerd 컨테이너만 대상이다 |
 | `pull` | `alpine:latest` 같은 짧은 이름을 받지 못한다 |
 

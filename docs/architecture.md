@@ -45,7 +45,7 @@ flowchart TD
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
 | `pkg/image` | `alpine`, 아카이브 경로 같은 이미지 인자를 rootfs 아카이브 경로와 명령으로 분리 | 이미지 다운로드 |
-| `pkg/util` | 컨테이너 ID 생성과 형식 검증, tar/tar.gz 해제 | |
+| `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제 | |
 | `pkg/containerd` | Phase 1에서 만든 containerd 클라이언트 | runc 기반 컨테이너 |
 
 ### `pkg/runtime` 내부 파일
