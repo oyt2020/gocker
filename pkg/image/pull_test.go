@@ -3,6 +3,7 @@ package image
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -147,8 +148,14 @@ func TestPull_ReportsLayerProgress(t *testing.T) {
 // 다시 받을 때는 이미 검증된 레이어를 재사용해야 한다
 func TestPull_CorruptedLayerThenRetry(t *testing.T) {
 	e := newPullEnv(t)
-	good, bad := digest.FromString("good"), digest.FromString("bad!")
-	e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), []byte("good"), []byte("bad!"))
+	// 손상된 레이어를 동시에 받는 수만큼의 정상 레이어 뒤에 둔다. 앞의 것이 하나라도 끝나야 받기 시작하므로, 실패했을 때
+	// 검증을 마친 레이어가 반드시 있다. 나머지는 받는 도중에 취소되어 저장되지 않았을 수 있다.
+	var good [][]byte
+	for i := range maxParallelDownloads {
+		good = append(good, fmt.Appendf(nil, "good-%d", i))
+	}
+	bad := digest.FromString("bad!")
+	e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), append(good, []byte("bad!"))...)
 	e.srv.ReplaceBlob(bad, []byte("evil"))
 
 	if _, err := e.m.Pull(context.Background(), e.name("app"), PullOptions{Platform: "linux/amd64"}); err == nil {
@@ -157,12 +164,27 @@ func TestPull_CorruptedLayerThenRetry(t *testing.T) {
 	if names := e.names(t); len(names) != 0 {
 		t.Fatalf("a failed pull must not create an image: %v", names)
 	}
+	downloads := make(map[digest.Digest]int) // 검증을 마치고 저장된 레이어 → 지금까지 내려받은 횟수
+	for _, layer := range good {
+		dgst := digest.FromBytes(layer)
+		has, err := e.store.HasBlob(ocispec.Descriptor{Digest: dgst, Size: int64(len(layer))})
+		if err != nil {
+			t.Fatalf("has blob: %v", err)
+		}
+		if has {
+			downloads[dgst] = e.srv.Downloads(dgst)
+		}
+	}
+	if len(downloads) == 0 {
+		t.Fatal("layers verified before the failure must be kept")
+	}
 
 	e.srv.ReplaceBlob(bad, []byte("bad!"))
-	before := e.srv.Downloads(good)
 	e.pull(t, "app", "linux/amd64")
-	if before == 1 && e.srv.Downloads(good) != 1 {
-		t.Error("the layer that was already verified should not be downloaded again")
+	for dgst, before := range downloads {
+		if n := e.srv.Downloads(dgst); n != before {
+			t.Errorf("verified layer %s was downloaded again (%d times, was %d)", dgst, n, before)
+		}
 	}
 }
 
