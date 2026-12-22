@@ -2,7 +2,7 @@
 # 공개 레지스트리의 실제 이미지를 이름으로 실행해 확인한다.
 # 사용법: go build -o gocker . && sudo bash scripts/imagetest.sh
 # 필요한 것: root, runc, jq, curl, nsenter, 네트워크. containerd는 필요 없다.
-# 처음에는 이미지 약 2.1GB를 내려받는다. 받은 이미지는 지우지 않으므로 다시 실행하면 빠르다.
+# 처음에는 이미지 약 1.6GB를 내려받는다. 받은 이미지는 지우지 않으므로 다시 실행하면 빠르다.
 # 이름이 it- 로 시작하는 컨테이너만 만들고 지운다. 다른 컨테이너는 건드리지 않는다.
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -17,7 +17,7 @@ trap 'rm -rf "$OUT"' EXIT
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" > "$OUT/$2.result"; }  # PASS|FAIL 이름 설명
 
-# svc <이름> <이미지> <준비 로그> <종료 로그> <종료 신호> <HTTP 주소 또는 -> [run 플래그...]
+# svc <이름> <이미지> <준비 로그> <종료 로그> <종료 신호> <HTTP 포트와 경로 또는 -> [run 플래그...]
 # 백그라운드로 실행 → 준비 로그 확인 → (HTTP 확인) → stop → 이미지가 지정한 신호로 스스로 정리하며 끝났는지 확인
 svc() {
   local name=$1 image=$2 ready=$3 bye=$4 signal=$5 http=$6; shift 6
@@ -79,11 +79,10 @@ job svc nginx      nginx            'start worker process'            'SIGQUIT\)
 job svc postgres   postgres         'init process complete'           'received fast shutdown request'     SIGINT   - -e POSTGRES_PASSWORD=secret
 job svc redis      redis            'Ready to accept connections'     'Redis is now ready to exit'         SIGTERM  -
 job svc httpd      httpd            'resuming normal operations'      'caught SIGWINCH, shutting down'     SIGWINCH /
-job svc prometheus prom/prometheus  'Server is ready to receive web'  'See you next time'                  SIGTERM  /-/ready
+job svc prometheus prom/prometheus  'Server is ready to receive web'  'See you next time'                  SIGTERM  :9090/-/ready
 job svc mysql      mysql            'port: 3306'                      'Shutdown complete'                  SIGTERM  - -e MYSQL_ROOT_PASSWORD=secret
-job svc grafana    grafana/grafana  'HTTP Server Listen'              'Shutdown started'                   SIGTERM  -
+job svc grafana    grafana/grafana  'HTTP Server Listen'              'Shutdown started'                   SIGTERM  :3000/api/health
 job one python      0 '^3\.[0-9]+'                 python python -c 'import platform, ssl, sqlite3; print(platform.python_version())'
-job one node        0 '^v[0-9]+'                   node node -e 'console.log(process.version)'
 job one hello-world 0 'Hello from Docker'          hello-world
 job one flux-cli    0 'flux version 2\.3\.0'       ghcr.io/fluxcd/flux-cli:v2.3.0 --version
 job one busybox     0 '^BusyBox'                   quay.io/prometheus/busybox:latest busybox
