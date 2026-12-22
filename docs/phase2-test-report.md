@@ -1,5 +1,7 @@
 # Gocker Phase 2 전체 명령어 테스트 결과 보고서
 
+> 이미지 지원 이전의 결과다. 최신 결과는 [이미지 지원 테스트 결과 보고서](phase2-image-test-report.md)에 있다.
+
 - 테스트 일자: 2026-11-19
 - 대상: `phase2_clean` 브랜치, 커밋 `e8bf747`
 - 방식: EC2에서 root 권한으로 gocker의 모든 명령어와 플래그를 실제 runc / containerd 위에서 실행
@@ -176,7 +178,7 @@
 
 | 테스트 | 내용 | 현재 동작 |
 |---|---|---|
-| C22 | `create nginx:latest` (알 수 없는 이미지) | 실패(1)하지만 원인 메시지가 부정확하다. 이미지로 인식하지 못한 첫 인자를 명령으로 취급해 `exec: "nginx:latest": executable file not found`가 나온다 ([image.go:25-37](../pkg/image/image.go)). |
+| C22 | `create nginx:latest` (알 수 없는 이미지) | 실패(1)하지만 원인 메시지가 부정확하다. 이미지로 인식하지 못한 첫 인자를 명령으로 취급해 `exec: "nginx:latest": executable file not found`가 나온다 ([image.go:25-37](https://github.com/oyt2020/gocker/blob/e8bf747/pkg/image/image.go)). |
 | R36 | `run -ti` | `flag provided but not defined: -ti`. `-it`만 별도 플래그로 정의돼 있다. |
 | P15 | `ps -aq` | `flag provided but not defined: -aq`. Go `flag` 패키지는 단축 플래그 묶음을 지원하지 않는다. `-a -q`는 동작한다. |
 | T28 | detach 컨테이너의 종료 코드 | 기록되지 않는다 (`exitCode` 없음). 데몬이 없는 구조에서 받아들인 한계다. |

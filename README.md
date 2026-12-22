@@ -1,6 +1,6 @@
 # Gocker
 
-Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에서는 OCI 번들(`config.json` + `rootfs`)을 직접 만들고 runc를 직접 제어해 컨테이너를 실행한다.
+Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 이미지를 직접 내려받아 OCI 번들(`config.json` + `rootfs`)을 만들고, runc를 제어해 컨테이너를 실행한다.
 
 - 상주 프로세스(데몬, shim)가 없다. 명령 한 번이 프로세스 한 번이다.
 - 컨테이너 라이프사이클 명령(`create`, `start`, `run`, `stop`, `ps`, `rm`)은 containerd 없이 동작한다.
@@ -29,7 +29,8 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 | [상태 모델과 라이프사이클](docs/lifecycle.md) | 상태 전이, 저장된 상태와 관측한 상태, 종료 코드 |
 | [설계 결정 기록](docs/decisions.md) | 선택지가 갈린 지점과 고른 이유 |
 | [운영 정책](docs/policies.md) | 시그널, 실패 처리, 동시성, 에러 분류 규칙 |
-| [테스트 보고서](docs/phase2-test-report.md) | 모든 명령어와 플래그에 대한 테스트 결과 (192개) |
+| [이미지 지원 테스트 보고서](docs/phase2-image-test-report.md) | 최신 결과. 모든 명령어와 플래그(209개), 실제 공개 이미지(13개) |
+| [Phase 2 테스트 보고서](docs/phase2-test-report.md) | 이미지 지원 이전의 결과와 실패 원인 분석 (192개) |
 
 ## 환경
 
@@ -39,7 +40,7 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 | Go | 1.26.6 |
 | runc | 필수. `create`, `start`, `run`, `stop`, `ps`, `rm`이 사용한다 |
 | containerd | `exec`, `version`을 쓸 때만 필요하다 |
-| 네트워크 | `pull`을 쓸 때만 필요하다. HTTPS로 레지스트리에 접속한다 |
+| 네트워크 | 이미지를 내려받을 때 필요하다(`pull`, 로컬에 없는 이미지의 `create`와 `run`). HTTPS로 레지스트리에 접속한다 |
 | 권한 | root. runc 실행과 `/var/lib/gocker` 접근에 필요하다 |
 
 ### 외부 패키지
@@ -661,7 +662,6 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 
 | 항목 | 현재 동작 |
 |---|---|
-| 서브커맨드의 `-h` | 도움말은 출력되지만 종료 코드가 1이다 |
 | `create -t` 뒤의 `start`, `run -d -t` | 실패한다. 데몬이 없어 가상 터미널을 유지할 프로세스가 없다. `-t`는 포그라운드 `run`에서만 쓸 수 있다 |
 | `run -d`의 종료 코드 | 기록되지 않는다 |
 | 중지된 컨테이너 | 다시 시작할 수 없다 |
@@ -690,8 +690,14 @@ E2E 테스트는 root 권한과 runc, 네트워크, `assets/alpine-minirootfs.ta
 sudo bash scripts/e2e.sh
 ```
 
-모든 명령어와 플래그를 확인하는 전체 테스트는 containerd, `jq`, `script(1)`도 필요하다. **호스트의 gocker 컨테이너를 모두 지우고 테스트 도중 containerd를 잠시 멈추므로** 테스트 전용 호스트에서 실행한다. 결과는 [테스트 보고서](docs/phase2-test-report.md)에 있다.
+모든 명령어와 플래그를 확인하는 전체 테스트는 containerd, `jq`, `script(1)`도 필요하다. **호스트의 gocker 컨테이너를 모두 지우고 테스트 도중 containerd를 잠시 멈추므로** 테스트 전용 호스트에서 실행한다. 결과는 [이미지 지원 테스트 보고서](docs/phase2-image-test-report.md)에 있다.
 
 ```bash
 sudo bash scripts/fulltest.sh
+```
+
+실제 공개 이미지(nginx, postgres, mysql, grafana 등)를 실행해 보는 테스트는 `jq`, `curl`, `nsenter`가 필요하다. 처음에는 이미지 약 1.6GB를 내려받는다. 다른 컨테이너는 건드리지 않는다.
+
+```bash
+sudo bash scripts/imagetest.sh
 ```
