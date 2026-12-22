@@ -80,13 +80,18 @@ func NewClient(transport http.RoundTripper) *Client {
 }
 
 // checkRedirect : blob은 보통 CDN으로 리다이렉트된다. 암호화되지 않은 주소로는 따라가지 않는다.
-// (다른 호스트로 이동할 때 Authorization 헤더를 빼는 것은 net/http가 한다)
+//
+// 토큰은 처음 요청한 서버에만 보낸다. net/http는 하위 도메인이나 포트만 다른 서버로 이동할 때는
+// Authorization 헤더를 그대로 전달하므로 직접 뺀다.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
 		return fmt.Errorf("refusing redirect to non-https address %s", req.URL.Host)
 	}
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if req.URL.Host != via[0].URL.Host {
+		req.Header.Del("Authorization")
 	}
 	return nil
 }

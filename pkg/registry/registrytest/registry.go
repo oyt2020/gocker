@@ -28,9 +28,9 @@ type Server struct {
 	mu         sync.Mutex
 	manifests  map[string]manifest // "<저장소>/<태그 또는 digest>"
 	blobs      map[digest.Digest][]byte
-	requests   []string // "registry /v2/...", "cdn /...", "token"
-	cdnAuth    []string // CDN이 받은 Authorization 헤더
-	validToken string
+	requests   []string          // "registry /v2/...", "cdn /...", "token"
+	cdnAuth    []string          // CDN이 받은 Authorization 헤더
+	tokens     map[string]string // 유효한 토큰 → 허용된 범위 (저장소마다 따로 발급한다)
 	tokenCount int
 	status     int // 0이 아니면 레지스트리가 모든 요청에 이 상태로 응답한다
 }
@@ -38,7 +38,7 @@ type Server struct {
 // New : 서버를 띄운다. 테스트가 끝나면 자동으로 닫힌다.
 func New(t testing.TB) *Server {
 	t.Helper()
-	s := &Server{manifests: make(map[string]manifest), blobs: make(map[digest.Digest][]byte)}
+	s := &Server{manifests: make(map[string]manifest), blobs: make(map[digest.Digest][]byte), tokens: make(map[string]string)}
 	s.registry = httptest.NewTLSServer(http.HandlerFunc(s.serveRegistry))
 	s.cdn = httptest.NewTLSServer(http.HandlerFunc(s.serveCDN))
 	t.Cleanup(s.registry.Close)
@@ -56,7 +56,7 @@ func (s *Server) Transport() http.RoundTripper { return s.registry.Client().Tran
 func (s *Server) ExpireTokens() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.validToken = ""
+	clear(s.tokens)
 }
 
 // FailWith : 레지스트리가 이후의 모든 요청에 status로 응답하게 한다 (0이면 해제)
@@ -161,8 +161,9 @@ func (s *Server) serveRegistry(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/token" {
 		s.tokenCount++
 		s.requests = append(s.requests, "token")
-		s.validToken = fmt.Sprintf("token-%d", s.tokenCount)
-		_ = json.NewEncoder(w).Encode(map[string]string{"token": s.validToken})
+		token := fmt.Sprintf("token-%d", s.tokenCount)
+		s.tokens[token] = r.URL.Query().Get("scope")
+		_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
 		return
 	}
 
@@ -176,8 +177,9 @@ func (s *Server) serveRegistry(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.validToken == "" || r.Header.Get("Authorization") != "Bearer "+s.validToken {
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="fake",scope="repository:%s:pull"`, s.registry.URL, repo))
+	scope := "repository:" + repo + ":pull"
+	if token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); s.tokens[token] != scope {
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="fake",scope="%s"`, s.registry.URL, scope))
 		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required")
 		return
 	}
