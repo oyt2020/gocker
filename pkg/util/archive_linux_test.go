@@ -31,8 +31,9 @@ func tarSymlink(name, target string) tarEntry {
 	return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0777}}
 }
 
-func tarHardlink(name, target string) tarEntry {
-	return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeLink, Linkname: target, Mode: 0644}}
+// tarHardlink : 원본과 inode를 공유하므로 권한도 원본과 같은 값을 적어야 한다 (실제 레이어도 그렇다)
+func tarHardlink(name, target string, mode int64) tarEntry {
+	return tarEntry{hdr: tar.Header{Name: name, Typeflag: tar.TypeLink, Linkname: target, Mode: mode}}
 }
 
 // buildLayer : 항목들을 순서대로 담은 레이어를 만든다
@@ -99,7 +100,7 @@ func TestApplyLayer_PreservesLinksAndModes(t *testing.T) {
 		tarDir("bin/", 0755),
 		tarFile("bin/su", 04755, "su"),
 		tarFile("bin/perl", 0755, "perl"),
-		tarHardlink("bin/perl5", "bin/perl"),
+		tarHardlink("bin/perl5", "bin/perl", 0755),
 		tarSymlink("bin/sh", "/bin/busybox"),
 	))
 
@@ -209,10 +210,10 @@ func TestApplyLayer_StaysInsideRoot(t *testing.T) {
 			return []tarEntry{tarFile("../outside/secret", 0644, "pwned")}
 		}},
 		{"hard link to outside", func(string) []tarEntry {
-			return []tarEntry{tarHardlink("stolen", "../outside/secret")}
+			return []tarEntry{tarHardlink("stolen", "../outside/secret", 0644)}
 		}},
 		{"hard link through symlink", func(outside string) []tarEntry {
-			return []tarEntry{tarSymlink("evil", outside), tarHardlink("stolen", "evil/secret")}
+			return []tarEntry{tarSymlink("evil", outside), tarHardlink("stolen", "evil/secret", 0644)}
 		}},
 		{"whiteout through symlink", func(outside string) []tarEntry {
 			return []tarEntry{tarSymlink("evil", outside), tarFile("evil/.wh.secret", 0644, "")}
