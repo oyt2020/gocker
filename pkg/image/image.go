@@ -1,5 +1,4 @@
-// Package image 이미지 참조를 컨테이너 rootfs 소스로 해석한다.
-// Phase 2에서는 로컬 rootfs 아카이브(tar / tar.gz)만 지원한다.
+// Package image 레지스트리에서 받은 이미지를 저장하고, 이미지와 사용자 입력에서 컨테이너의 rootfs와 실행할 프로세스를 정한다.
 package image
 
 import (
@@ -9,14 +8,6 @@ import (
 
 // DefaultRootFS 기본 이미지(alpine) rootfs 아카이브 경로 (작업 디렉터리 기준)
 const DefaultRootFS = "assets/alpine-minirootfs.tar.gz"
-
-// defaultCommand 명령어를 지정하지 않았을 때 실행할 기본 명령어
-var defaultCommand = []string{"/bin/sh"}
-
-// DefaultCommand 기본 명령어의 복사본 반환
-func DefaultCommand() []string {
-	return append([]string(nil), defaultCommand...)
-}
 
 // Resolve : 이미지 참조를 rootfs 아카이브 경로로 해석한다. 이미지로 인식되지 않으면 ok=false.
 //   - "alpine", "alpine:latest" → 기본 alpine 아카이브
@@ -40,6 +31,7 @@ func Resolve(ref string) (rootfs string, ok bool) {
 // ResolveArgs : `[IMAGE] [COMMAND] [ARG...]` 형태의 인자를 rootfs 경로와 실행 명령어로 분리한다.
 // rootfsOverride(--rootfs)가 주어지면 모든 인자를 명령어로 취급한다.
 // 첫 인자가 이미지로 해석되지 않으면 기본 이미지를 사용하고 모든 인자를 명령어로 취급한다.
+// 명령어를 주지 않았으면 빈 값을 반환한다. 이때 실행할 명령은 이미지 설정이 정한다 (ResolveProcess).
 func ResolveArgs(rootfsOverride string, args []string) (rootfs string, command []string) {
 	switch {
 	case rootfsOverride != "":
@@ -52,10 +44,6 @@ func ResolveArgs(rootfsOverride string, args []string) (rootfs string, command [
 		} else {
 			rootfs, command = DefaultRootFS, args
 		}
-	}
-
-	if len(command) == 0 {
-		command = DefaultCommand()
 	}
 	return rootfs, command
 }
