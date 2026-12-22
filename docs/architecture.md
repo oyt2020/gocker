@@ -19,7 +19,7 @@ Gocker는 **데몬이 없는 CLI**다. 명령 한 번이 프로세스 한 번이
 flowchart TD
     main["main.go<br/>시그널을 ctx 취소로 변환, 조립"] --> cli["pkg/cli<br/>플래그 파싱, stdio 연결, 종료 코드"]
     cli --> rt["pkg/runtime<br/>라이프사이클 조율 (API 경계)"]
-    cli --> img["pkg/image<br/>pull, 이미지 저장소, 이미지 인자 해석"]
+    cli --> img["pkg/image<br/>pull, 이미지 저장소, 이미지 설정, rootfs 해제"]
     img --> reg["pkg/registry<br/>매니페스트, blob, 익명 토큰"]
     cli --> ctd["pkg/containerd<br/>version / exec"]
     rt --> store["pkg/store<br/>레코드, 상태 머신, 잠금"]
@@ -44,11 +44,11 @@ flowchart TD
 | `pkg/cli` | 플래그 파싱, 표준 입출력을 어디에 연결할지 결정, 터미널 raw 모드 전환과 복구, 컨테이너 종료 코드를 프로세스 종료 코드로 반환 | 컨테이너 상태 판단 |
 | `pkg/runtime` | 생성, 시작, 실행, 중지, 삭제, 조회의 순서와 실패 처리. CLI가 보는 유일한 인터페이스(`ContainerRuntime`) | 터미널 제어, 플래그 해석 |
 | `pkg/store` | 메타데이터 레코드 저장(원자적 쓰기), 상태 머신 규칙, 컨테이너 잠금과 이름 잠금 | runc 조회 |
-| `pkg/bundle` | 번들 디렉터리 생성과 삭제, 모든 파일 경로 계산(`Layout`), rootfs 아카이브 해제 호출 | config.json 내용 |
+| `pkg/bundle` | 번들 디렉터리 생성과 삭제, 모든 파일 경로 계산(`Layout`), rootfs 소스(`RootFSSource`) 호출 | config.json 내용, rootfs의 출처 |
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
-| `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지 인자를 rootfs 아카이브 경로와 명령으로 분리 | HTTP 통신, 레이어 해제 |
+| `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지나 로컬 아카이브를 rootfs로 푼다 | HTTP 통신, tar 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
 | `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
 | `pkg/containerd` | Phase 1에서 만든 containerd 클라이언트 | runc 기반 컨테이너 |
@@ -69,7 +69,7 @@ flowchart TD
 - **CLI는 `runtime`만 안다.** `store`의 타입은 `runtime`이 별칭으로 내보내므로 CLI가 `store`를 직접 import하지 않는다.
 - **`runtime`은 하위 패키지를 인터페이스로 주입받는다.** `NewContainerRuntime(bundle, oci, runc, store, reaper)`에 `nil`을 넘기면 기본 구현을 쓴다. 단위 테스트는 여기에 가짜 runc와 가짜 reaper를 넣는다.
 - **하위 패키지끼리는 서로를 모른다.** `store`, `bundle`, `oci`, `runc`, `reaper`는 `util` 외에 서로를 import하지 않는다. 이들을 엮는 것은 `runtime`뿐이다.
-- **이미지 쪽은 런타임과 독립적이다.** `pkg/image`와 `pkg/registry`는 `runtime`과 그 하위 패키지를 모르고, `runtime`도 이들을 모른다. CLI가 `image.Manager` 인터페이스로 호출한다.
+- **이미지 쪽은 런타임과 독립적이다.** `pkg/image`와 `pkg/registry`는 `runtime`과 그 하위 패키지를 모르고, `runtime`도 이들을 모른다. 둘을 잇는 것은 CLI다. CLI가 이미지를 찾아 `RootFSSource`로 런타임에 넘기고, 런타임은 그것이 이미지인지 아카이브인지 모른다.
 - **외부 프로세스 호출은 두 곳에만 있다.** runc 바이너리는 `pkg/runc`, containerd 데몬은 `pkg/containerd`를 통해서만 접근한다.
 - **네트워크 통신은 `pkg/registry`에만 있다.**
 
@@ -78,7 +78,7 @@ flowchart TD
 | 명령 | 백엔드 | 비고 |
 |---|---|---|
 | `create`, `start`, `run`, `stop`, `ps`, `rm` | runc | Phase 2에서 새로 구현. containerd가 꺼져 있어도 동작한다 |
-| `pull`, `images`, `rmi` | 레지스트리, 이미지 저장소 | containerd가 꺼져 있어도 동작한다. 받은 이미지는 아직 `create`, `run`에 쓸 수 없다 |
+| `pull`, `images`, `rmi` | 레지스트리, 이미지 저장소 | containerd가 꺼져 있어도 동작한다. `create`와 `run`도 이 저장소의 이미지를 쓴다 |
 | `version` | containerd | containerd의 버전을 조회한다 |
 | `exec` | containerd | containerd 컨테이너만 대상. `gocker run`으로 만든 컨테이너에는 쓸 수 없다. 이후 `runc exec`로 확장 예정 |
 

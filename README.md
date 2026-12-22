@@ -63,9 +63,9 @@ Go로 만든 교육용 컨테이너 런타임이다. 지금 단계(Phase 2)에�
 sudo apt install -y runc containerd
 ```
 
-### rootfs 아카이브 준비
+### rootfs 아카이브 (선택)
 
-Phase 2의 `create`와 `run`은 containerd 이미지가 아니라 **로컬 rootfs 아카이브**(`.tar`, `.tar.gz`, `.tgz`)로 컨테이너를 만든다. 기본 이미지 `alpine`은 `assets/alpine-minirootfs.tar.gz`를 가리킨다. 이 파일은 저장소에 들어 있지 않으므로 내려받아야 한다.
+이미지 대신 로컬 rootfs 아카이브로도 컨테이너를 만들 수 있다(`--rootfs`). 네트워크가 없는 환경이나 직접 만든 rootfs를 시험할 때 쓴다. E2E 테스트에는 아래 파일이 필요하다.
 
 ```bash
 mkdir -p assets
@@ -74,8 +74,6 @@ mkdir -p assets
 ```bash
 curl -fsSL -o assets/alpine-minirootfs.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz
 ```
-
-기본 경로는 작업 디렉터리 기준이다. `alpine`이라는 이름을 쓰려면 저장소 루트에서 실행해야 한다.
 
 ### 빌드
 
@@ -98,6 +96,10 @@ sudo ./gocker run -d --name my-box alpine sleep 300
 ```
 
 ```bash
+sudo ./gocker run -d --name db -e POSTGRES_PASSWORD=secret postgres
+```
+
+```bash
 sudo ./gocker ps -a
 ```
 
@@ -113,17 +115,12 @@ sudo ./gocker rm my-box
 
 ### 이미지 인자
 
-`create`와 `run`의 첫 번째 인자는 다음 순서로 해석한다.
+`create`와 `run`의 첫 번째 인자는 항상 이미지다. 이름은 Docker와 같은 규칙으로 해석하고([`pull`](#gocker-pull) 참고), 이미지 ID의 앞부분(4자 이상)으로도 지정할 수 있다.
 
-| 첫 번째 인자 | 해석 |
-|---|---|
-| `alpine`, `alpine:latest` | `assets/alpine-minirootfs.tar.gz` |
-| `.tar`, `.tar.gz`, `.tgz`로 끝나는 경로 | 그 아카이브 |
-| 존재하는 파일의 경로 | 그 파일 |
-| 그 밖 | 이미지가 아니라 명령으로 본다. 이미지는 기본값(`alpine`)을 쓴다 |
-
-- `--rootfs`를 주면 남은 인자는 모두 명령이다.
-- 명령을 주지 않으면 `/bin/sh`를 실행한다.
+- 로컬에 없는 이미지는 자동으로 내려받는다. 진행 상황은 표준 에러로 출력하므로, 표준 출력에는 컨테이너의 출력이나 ID만 나온다.
+- 로컬에 있으면 레지스트리에 새 버전이 있어도 다시 받지 않는다. 갱신하려면 `gocker pull`을 실행한다.
+- 명령을 주지 않으면 이미지에 지정된 명령을 실행한다. 명령을 주면 이미지의 `Cmd`를 대신하고, `Entrypoint`는 그대로 앞에 붙는다.
+- `--rootfs`를 주면 이미지 대신 로컬 아카이브를 쓴다. 이때 남은 인자는 모두 명령이고, 명령이 없으면 `/bin/sh`를 실행한다.
 - 플래그는 이미지 앞에 써야 한다. 이미지 뒤의 플래그는 컨테이너 명령의 인자가 된다.
 
 ### 컨테이너 지정
@@ -152,17 +149,18 @@ sudo ./gocker rm my-box
 |---|---|
 | `/var/lib/gocker/state/` | 컨테이너 레코드(`<id>.json`)와 잠금 파일 |
 | `/var/lib/gocker/containers/<id>/` | OCI 번들 (`config.json`, `rootfs/`, `container.log`, `runc.log`) |
+| `/var/lib/gocker/images/` | 내려받은 이미지 (OCI Image Layout) |
 
 ---
 
 ## gocker create
 
-rootfs 아카이브로 컨테이너를 만든다. 실행은 하지 않는다. 성공하면 컨테이너 ID를 출력한다.
+이미지로 컨테이너를 만든다. 실행은 하지 않는다. 성공하면 컨테이너 ID를 출력한다.
 
 ### Usage
 
 ```bash
-gocker create [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]
+gocker create [OPTIONS] IMAGE [COMMAND] [ARG...]
 ```
 
 ### Options
@@ -174,7 +172,7 @@ gocker create [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]
 | `-e KEY=VALUE` | 환경 변수. 여러 번 쓸 수 있다. `-e KEY`처럼 이름만 쓰면 현재 셸의 값을 전달한다 |
 | `-w` | 컨테이너 안의 작업 디렉터리. 절대 경로여야 하고, 없으면 만들어진다 |
 | `--entrypoint` | 이미지의 Entrypoint 대신 실행할 명령. 인자는 명령어 자리에 쓴다 |
-| `--rootfs` | rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
+| `--rootfs` | 이미지 대신 쓸 로컬 rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
 | `-t` | 가상 터미널(TTY) 할당. [알려진 한계](#알려진-한계) 참고 |
 | `-h` | 도움말 출력 |
 
@@ -190,11 +188,12 @@ gocker create --rootfs assets/alpine-minirootfs.tar.gz sh
 
 ### 동작 방식
 
-1. 컨테이너 ID(12자리 16진수)를 만든다.
-2. 레코드를 `CREATED` 상태로 저장한다. 이름이 있으면 중복을 검사한다.
-3. 번들 디렉터리를 만들고 rootfs 아카이브를 푼다.
-4. OCI 런타임 명세(`config.json`)를 만들어 저장한다.
-5. `runc create`를 실행한다.
+1. 이미지를 찾는다. 로컬에 없으면 내려받는다.
+2. 컨테이너 ID(12자리 16진수)를 만든다.
+3. 레코드를 `CREATED` 상태로 저장한다. 이름이 있으면 중복을 검사한다.
+4. 번들 디렉터리를 만들고 이미지의 레이어를 차례로 푼다.
+5. 이미지 설정과 플래그를 합쳐 OCI 런타임 명세(`config.json`)를 만든다.
+6. `runc create`를 실행한다.
 
 도중에 실패하면 만든 것을 역순으로 되돌린다. 컨테이너의 출력은 번들의 `container.log`에 기록된다.
 
@@ -243,7 +242,7 @@ gocker start my-box 3f9a1c0b7e2d
 ### Usage
 
 ```bash
-gocker run [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]
+gocker run [OPTIONS] IMAGE [COMMAND] [ARG...]
 ```
 
 ### Options
@@ -260,7 +259,7 @@ gocker run [OPTIONS] [ROOTFS_OR_IMAGE] [COMMAND] [ARG...]
 | `-e KEY=VALUE` | 환경 변수. 여러 번 쓸 수 있다. `-e KEY`처럼 이름만 쓰면 현재 셸의 값을 전달한다 |
 | `-w` | 컨테이너 안의 작업 디렉터리. 절대 경로여야 하고, 없으면 만들어진다 |
 | `--entrypoint` | 이미지의 Entrypoint 대신 실행할 명령. 인자는 명령어 자리에 쓴다 |
-| `--rootfs` | rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
+| `--rootfs` | 이미지 대신 쓸 로컬 rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
 | `-h` | 도움말 출력 |
 
 ### Examples
@@ -467,9 +466,6 @@ gocker rm box1 box2 box3
 
 공개 레지스트리에서 이미지를 내려받아 로컬 이미지 저장소에 넣습니다. containerd는 필요하지 않습니다.
 
-> [!NOTE]
-> `create`와 `run`은 아직 이 이미지를 쓰지 않고 로컬 rootfs 아카이브를 씁니다.
-
 ### Usage
 
 ```bash
@@ -669,15 +665,16 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 | `create -t` 뒤의 `start`, `run -d -t` | 실패한다. 데몬이 없어 가상 터미널을 유지할 프로세스가 없다. `-t`는 포그라운드 `run`에서만 쓸 수 있다 |
 | `run -d`의 종료 코드 | 기록되지 않는다 |
 | 중지된 컨테이너 | 다시 시작할 수 없다 |
-| 포그라운드 `run` 중 SIGINT | 컨테이너에는 SIGTERM으로 전달된다 |
+| 포그라운드 `run` 중 SIGINT | 컨테이너에는 종료 신호(기본 SIGTERM)로 전달된다 |
 | Ctrl+C 뒤 유예 시간(2초) 중에 한 번 더 Ctrl+C | gocker가 즉시 끝나고 컨테이너가 남을 수 있다 |
-| 알 수 없는 이미지 이름 | 명령으로 해석되어 "실행 파일을 찾을 수 없음" 에러가 난다 |
+| 네트워크 | 컨테이너는 외부와 통신할 수 없고, 호스트에서 컨테이너에 접속할 수도 없다 |
+| 이미지의 `User` | 따르지 않고 root로 실행한다. 경고를 출력한다. elasticsearch처럼 root 실행을 스스로 거부하는 이미지는 쓸 수 없다 |
+| 디스크 | 컨테이너마다 이미지의 파일을 복사한다. 큰 이미지는 생성에 시간이 걸린다 |
 | `-ti`, `-aq` 같은 묶은 플래그 | 지원하지 않는다 |
-| rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 컨테이너 프로세스가 root로 실행되고 user namespace와 seccomp가 없다 |
+| 이미지와 rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 컨테이너 프로세스가 root로 실행되고 user namespace와 seccomp가 없다 |
 | `exec` | containerd 컨테이너만 대상이다 |
 | 환경 변수(`-e`) | `config.json`에 평문으로 저장된다. 파일은 root만 읽을 수 있지만, 비밀번호를 넘길 때는 주의해야 한다 |
 | `pull` | 공개 이미지만 받을 수 있다. 로그인이 필요한 이미지, HTTP나 자체 서명 인증서를 쓰는 레지스트리는 지원하지 않는다 |
-| 내려받은 이미지 | 아직 `create`와 `run`에 쓸 수 없다 |
 
 ## 테스트
 

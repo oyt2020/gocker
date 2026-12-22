@@ -126,7 +126,7 @@ stateDiagram-v2
   "id": "3f9a1c0b7e2d",
   "name": "web",
   "createdAt": "2026-11-17T01:23:45.678Z",
-  "image": "assets/alpine-minirootfs.tar.gz",
+  "image": "docker.io/library/alpine:latest",
   "command": ["sh", "-c", "exit 3"],
   "bundlePath": "/var/lib/gocker/containers/3f9a1c0b7e2d",
   "state": "STOPPED",
@@ -137,6 +137,7 @@ stateDiagram-v2
 
 - `name`, `exitCode`, `stopSignal`(이미지가 지정한 종료 신호)은 값이 없으면 필드 자체가 없다.
 - `command`는 이미지의 Entrypoint까지 합친 전체 명령이다.
+- `image`는 이미지의 전체 이름이다. `--rootfs`로 만들었으면 아카이브의 경로다.
 - `pid`는 `RUNNING`일 때만 0이 아니다.
 - 레코드는 임시 파일에 쓰고 fsync한 뒤 rename한다. 쓰는 도중 중단돼도 기존 레코드가 깨지지 않는다.
 
