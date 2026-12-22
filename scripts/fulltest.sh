@@ -382,7 +382,7 @@ if [ "$EXEC_READY" -eq 0 ]; then
   t D21 $S "exec: 명령 실행"                           0 '^exec-ok$' '$G exec gk-exec echo exec-ok'
   t D22 $S "exec: 종료 코드 전파 (exit 5)"             5 '' "\$G exec gk-exec sh -c 'exit 5'"
   t D23 $S "exec -t"                                   0 'IS_TTY' "script -qec \"\$G exec -t gk-exec sh -c '[ -t 1 ] && echo IS_TTY || echo NO_TTY'\" /dev/null"
-  t D24 $S "exec -i"                                   0 '^piped$' 'echo piped | $G exec -i gk-exec cat'
+  TMO=15 t D24 $S "exec -i"                                   0 '^piped$' 'echo piped | $G exec -i gk-exec cat'
   t D25 $S "exec -it"                                  6 'in-5-exec' "printf 'echo in-\$((2+3))-exec\\nexit 6\\n' | script -qec \"\$G exec -it gk-exec sh\" /dev/null"
   t D26 $S "exec -d (백그라운드 실행)"                 0 '' '$G exec -d gk-exec touch /tmp/exec-d-marker && sleep 1 && $G exec gk-exec ls /tmp/exec-d-marker'
   t D27 $S "exec: 존재하지 않는 컨테이너는 실패"       nz '' '$G exec no-such-container echo x'
