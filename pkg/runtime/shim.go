@@ -28,6 +28,7 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	if err == nil {
 		defer release()
 		proc, err = r.shimCreate(ctx, id)
+		defer func() { _ = proc.terminal.close() }() // 도중에 그만두는 경로를 위한 것이다. 보통은 아래에서 닫는다.
 	}
 	if readyErr := ready(err); readyErr != nil && err == nil {
 		// 결과를 받기 전에 gocker가 죽었다. 컨테이너 ID를 받은 사람이 없어 시작될 일도 없으므로 runc 컨테이너를 지운다.
@@ -38,8 +39,13 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 		return err
 	}
 
-	_, err = r.waitForExit(ctx, id, proc.pid, r.shimStopTimeout)
-	return err
+	exit := r.waitForExit(ctx, id, proc.pid, r.shimStopTimeout)
+	if exit.err != nil {
+		return exit.err
+	}
+	// 남은 출력을 먼저 옮긴다. 그래야 종료 코드가 보이는 순간에는 container.log도 완성되어 있다.
+	outputErr := proc.terminal.close()
+	return errors.Join(r.recordExit(id, exit), outputErr)
 }
 
 // shimCreate : 컨테이너의 부모가 되어 `runc create`를 실행한다
@@ -52,9 +58,9 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string) (proc container
 		return proc, fmt.Errorf("become child subreaper: %w", err)
 	}
 	proc, err = r.runcCreate(ctx, id, processIO{terminal: meta.Terminal})
-	if err == nil && proc.master != nil {
-		// 아직 PTY master를 유지하지 않는다: 여기서 닫히면 컨테이너 프로세스가 끝나고, 이후 start는 실패한다 (알려진 한계)
-		_ = proc.master.Close()
+	if err == nil {
+		// 아직 터미널을 유지하지 않는다: 여기서 닫히면 컨테이너 프로세스가 끝나고, 이후 start는 실패한다 (알려진 한계)
+		_ = proc.terminal.close()
 	}
 	return proc, err
 }

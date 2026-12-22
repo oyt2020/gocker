@@ -228,7 +228,8 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, launch fun
 
 // processIO 컨테이너 프로세스의 표준 입출력
 type processIO struct {
-	terminal bool      // PTY를 할당한다. 이때 아래 셋은 쓰지 않고, 호출자가 PTY master로 입출력한다.
+	// terminal PTY를 할당한다. 이때 출력은 stderr까지 모두 stdout으로 나오고(nil이면 버린다), 입력은 terminal.copyInput으로 넣는다.
+	terminal bool
 	stdin    *os.File  // nil이면 /dev/null
 	stdout   io.Writer // nil이면 container.log
 	stderr   io.Writer // nil이면 container.log
@@ -236,8 +237,8 @@ type processIO struct {
 
 // containerProcess 만들어진 컨테이너의 init 프로세스. 이것을 만든 gocker 프로세스(포그라운드 run 또는 shim)가 끝까지 맡는다.
 type containerProcess struct {
-	pid    int
-	master *os.File // terminal 모드의 PTY master (아니면 nil). 닫을 책임은 맡은 쪽에 있다.
+	pid      int
+	terminal *terminal // 가상 터미널이 없으면 nil. 컨테이너가 끝난 뒤 닫을 책임은 맡은 쪽에 있다.
 }
 
 // runcCreate : 준비된 번들로 `runc create`를 실행한다. 이 함수를 부른 프로세스가 컨테이너의 부모가 되려면
@@ -267,9 +268,9 @@ func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) 
 		ioOpts.Stdout = pio.stdout
 		ioOpts.Stderr = pio.stderr
 		if ioOpts.Stdout == nil || ioOpts.Stderr == nil {
-			lf, err := os.OpenFile(layout.LogFilePath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+			lf, err := r.openLog(id)
 			if err != nil {
-				return proc, fmt.Errorf("open container log file: %w", err)
+				return proc, err
 			}
 			defer lf.Close()
 			if ioOpts.Stdout == nil {
@@ -289,13 +290,24 @@ func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) 
 		return proc, fmt.Errorf("find container process: %w", err)
 	}
 
-	// terminal 모드: runc가 보낸 PTY master 수신
+	// terminal 모드: runc가 보낸 PTY master를 받아 출력을 옮기기 시작한다
 	if console != nil {
-		if proc.master, err = console.WaitMaster(ctx); err != nil {
+		master, err := console.WaitMaster(ctx)
+		if err != nil {
 			return proc, fmt.Errorf("receive pty master: %w", err)
 		}
+		proc.terminal = newTerminal(master, pio.stdout)
 	}
 	return proc, nil
+}
+
+// openLog : 컨테이너의 출력을 이어 쓸 container.log를 연다
+func (r *runcRuntime) openLog(id string) (*os.File, error) {
+	f, err := os.OpenFile(r.bundleMgr.Layout().LogFilePath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, fmt.Errorf("open container log file: %w", err)
+	}
+	return f, nil
 }
 
 // deleteRunc : runc 컨테이너를 삭제한다. 이미 없는 것은 정상으로 본다.

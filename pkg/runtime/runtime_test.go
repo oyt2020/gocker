@@ -335,7 +335,10 @@ type fakeLauncher struct {
 
 func (f *fakeLauncher) Launch(ctx context.Context, id, logPath string) error {
 	if f.alive == nil {
-		_, err := f.rt.shimCreate(ctx, id)
+		proc, err := f.rt.shimCreate(ctx, id)
+		if proc.terminal != nil {
+			_ = proc.terminal.master.Close() // 프로세스가 죽으면 커널이 닫는다
+		}
 		return err
 	}
 	ready := make(chan error, 1)
@@ -834,6 +837,47 @@ func TestRun_WaitFailureIsReported(t *testing.T) {
 	}
 	if res.ExitCode != -1 {
 		t.Fatalf("exit code = %d, want -1 on wait failure", res.ExitCode)
+	}
+}
+
+// exitHook : 종료 코드가 기록되는 순간을 알려 주는 저장소
+type exitHook struct {
+	store.ContainerStore
+	onExit func()
+}
+
+func (h exitHook) Put(meta *ContainerMetadata) error {
+	if meta.ExitCode != nil {
+		h.onExit()
+	}
+	return h.ContainerStore.Put(meta)
+}
+
+// writerFunc : 함수를 io.Writer로 쓴다
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// 출력을 받는 쪽이 멈춰 있어도(예: 넘기지 않은 less) 종료 코드는 곧바로 기록된다
+func TestRun_TerminalRecordsExitWithoutWaitingForOutput(t *testing.T) {
+	e := newTestEnv(t)
+	e.runc.output = "hello from pty\r\n"
+	e.reaper.exitCode = 7
+
+	recorded := make(chan struct{})
+	e.rt.(*runcRuntime).store = exitHook{e.store, func() { close(recorded) }}
+	stuck := writerFunc(func(p []byte) (int, error) {
+		select {
+		case <-recorded:
+		case <-time.After(5 * time.Second):
+			return 0, errors.New("the exit code was not recorded while the output was blocked")
+		}
+		return len(p), nil
+	})
+
+	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{Terminal: true}, Stdout: stuck})
+	if err != nil || res.ExitCode != 7 {
+		t.Fatalf("run = %+v, %v; want exit code 7", res, err)
 	}
 }
 
