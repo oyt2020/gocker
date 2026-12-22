@@ -155,6 +155,8 @@ C20=$(last)
 t C21 $S "create -t 컨테이너를 start 하면 RUNNING"    0 '' '$G start $C20 && sleep 1 && eq "$(obs $C20)" RUNNING'
 t C22 $S "[관찰] 알 수 없는 이미지 이름(nginx:latest)" any '' '$G create nginx:latest; echo "rc=$?"'
 t C23 $S "정의되지 않은 플래그는 실패"                nz 'flag provided but not defined' '$G create --bogus alpine'
+t C24 $S "create -e, -w, --entrypoint 가 start 때 적용됨" 0 '^/tmp:from-env$' 'id=$($G create -e V=from-env -w /tmp --entrypoint /bin/sh alpine -c "echo \$PWD:\$V") && $G start $id >/dev/null && sleep 1 && clog $id'
+t C25 $S "config.json 은 root 만 읽을 수 있음"          0 '^600$' 'id=$($G create -e PASSWORD=secret alpine) && stat -c %a $ROOT/containers/$id/config.json'
 clean
 
 ############################################################ start
@@ -238,6 +240,15 @@ SNAP=$(snap)
 TMO=20 t R43 $S "run --rm 중 SIGTERM → 컨테이너 핸들러 실행, 43으로 종료" 43 'TRAP-TERM' 'timeout --preserve-status -s TERM 2 $G run --rm alpine sh -c "$TRAPCMD"'
 t R44 $S "핸들러로 끝난 --rm 컨테이너도 정리됨"       0 '' 'eq "$(snap)" "$SNAP"'
 TMO=20 t R45 $S "run -t 중 gocker 에 SIGTERM → 컨테이너에 SIGTERM 전달, 43으로 종료" 43 'TRAP-TERM' 'script -qec "timeout --preserve-status -s TERM 2 $G run -t --rm alpine sh -c \"\$TRAPCMD\"" /dev/null'
+t R46 $S "-e: 환경 변수 전달"                         0 '^v1$' "\$G run --rm -e K=v1 alpine sh -c 'echo \$K'"
+t R47 $S "-e 여러 번: 나중 값이 우선, 기본 PATH 는 유지" 0 '^v2 b /usr/local/sbin' "\$G run --rm -e K=v1 -e L=b -e K=v2 alpine sh -c 'echo \$K \$L \$PATH'"
+t R48 $S "-e KEY: 현재 셸의 값을 전달"                0 '^from-shell$' "FT_HOST=from-shell \$G run --rm -e FT_HOST alpine sh -c 'echo \$FT_HOST'"
+t R49 $S "-e: 이름이 빈 값은 거부"                    nz '이름이 비어' '$G run --rm -e =x alpine true'
+t R50 $S "-w: 작업 디렉터리"                          0 '^/etc$' '$G run --rm -w /etc alpine pwd'
+t R51 $S "-w: 상대 경로는 거부"                       nz 'absolute path' '$G run --rm -w etc alpine pwd'
+t R52 $S "--entrypoint: 인자는 Entrypoint 뒤에 붙음"  0 '^a b$' '$G run --rm --entrypoint /bin/echo alpine a b'
+t R53 $S "--entrypoint 만 주면 기본 명령(/bin/sh)을 쓰지 않음" 0 '^root$' '$G run --rm --entrypoint /usr/bin/whoami alpine'
+t R54 $S "--entrypoint \"\" 에 명령도 없으면 거부"     nz 'no command specified' '$G run --rm --entrypoint "" alpine'
 # 포그라운드 컨테이너를 밖에서 stop → 포그라운드 gocker는 128+SIGKILL=137로 종료
 $G run --name r-fg alpine sleep 300 >"$OUT/R39.bg" 2>&1 </dev/null &
 FG_JOB=$!
