@@ -41,7 +41,11 @@ func TestSignalContext_SurvivesRepeatedHangup(t *testing.T) {
 // nohup으로 실행한 gocker는 터미널 창이 닫혀도 하던 일을 계속한다
 func TestSignalContext_KeepsIgnoringHangup(t *testing.T) {
 	signal.Ignore(syscall.SIGHUP)
-	defer signal.Reset(syscall.SIGHUP)
+	defer func() { // signal.Reset은 무시 상태를 풀지 않으므로, 한 번 받겠다고 했다가 그만두어 기본 동작으로 되돌린다
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGHUP)
+		signal.Stop(c)
+	}()
 
 	ctx := signalContext()
 	hangup(t)
