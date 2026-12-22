@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -318,5 +319,25 @@ func TestDispatcher_ContainerdSupplierLazy(t *testing.T) {
 	_ = d.Execute(context.Background(), []string{"version"})
 	if !supplierCalled {
 		t.Fatalf("expected supplier called for version command")
+	}
+}
+
+// -h는 요청한 도움말을 출력한 것이므로 실패가 아니다. 잘못된 플래그는 여전히 실패다.
+func TestDispatcher_HelpIsNotAnError(t *testing.T) {
+	d := NewDispatcher(&mockRuntime{}, &mockImages{}, nil)
+	for _, cmd := range []string{"create", "start", "run", "stop", "ps", "rm", "pull", "images", "rmi", "exec"} {
+		out := captureStdout(t, func() {
+			if err := d.Execute(context.Background(), []string{cmd, "-h"}); err != nil {
+				t.Errorf("%s -h: %v", cmd, err)
+			}
+		})
+		if !strings.Contains(out, "Usage: gocker "+cmd) {
+			t.Errorf("%s -h should print its usage, got %q", cmd, out)
+		}
+		_ = captureStdout(t, func() {
+			if err := d.Execute(context.Background(), []string{cmd, "--no-such-flag"}); err == nil {
+				t.Errorf("%s: an unknown flag should fail", cmd)
+			}
+		})
 	}
 }

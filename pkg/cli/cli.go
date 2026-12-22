@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 
 	ctd "github.com/oyt2020/gocker/pkg/containerd"
@@ -32,6 +34,14 @@ func NewDispatcher(rt runtime.ContainerRuntime, images image.Manager, ctdSupplie
 
 // Execute 명령행 인자를 파싱하여 해당하는 서브커맨드 핸들러로 라우팅
 func (d *Dispatcher) Execute(ctx context.Context, args []string) error {
+	err := d.dispatch(ctx, args)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil // -h: 도움말은 이미 출력되었고, 요청대로 한 것이므로 실패가 아니다
+	}
+	return err
+}
+
+func (d *Dispatcher) dispatch(ctx context.Context, args []string) error {
 	if len(args) < 1 {
 		d.printUsage()
 		return nil
@@ -92,7 +102,7 @@ func (d *Dispatcher) printUsage() {
 }
 
 func (d *Dispatcher) handleVersion(ctx context.Context, _ []string) error {
-	fmt.Println("gocker version: 0.2.0 (Phase 2 - OCI / runc engine)")
+	fmt.Println("gocker version: 0.3.0 (Phase 2 - OCI / runc engine, OCI images)")
 
 	c, err := d.ctdSupplier()
 	if err != nil {
