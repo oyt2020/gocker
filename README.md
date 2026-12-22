@@ -2,7 +2,7 @@
 
 Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 이미지를 직접 내려받아 OCI 번들(`config.json` + `rootfs`)을 만들고, runc를 제어해 컨테이너를 실행한다.
 
-- 상주 데몬이 없다. 명령 한 번이 프로세스 한 번이다. 백그라운드 컨테이너에만 shim이라는 작은 프로세스가 하나씩 붙어, 컨테이너가 끝날 때까지 남아 있다가 종료 코드를 기록한다.
+- 상주 데몬이 없다. 명령 한 번이 프로세스 한 번이다. 백그라운드 컨테이너에만 shim이라는 작은 프로세스가 하나씩 붙어, 컨테이너가 끝날 때까지 가상 터미널을 유지하고 종료 코드를 기록한다.
 - 컨테이너 라이프사이클 명령(`create`, `start`, `run`, `stop`, `ps`, `rm`)은 containerd 없이 동작한다.
 - 이미지 명령(`pull`, `images`, `rmi`)은 레지스트리와 직접 통신하고 자체 저장소를 쓴다. 역시 containerd가 필요 없다.
 - `exec`와 `version`은 Phase 1에서 만든 containerd 기반 구현을 쓴다.
@@ -49,12 +49,13 @@ Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 �
 2. github.com/containerd/errdefs
 3. github.com/containerd/platforms
 4. github.com/distribution/reference
-5. github.com/opencontainers/go-digest
-6. github.com/opencontainers/image-spec
-7. github.com/opencontainers/runtime-spec
-8. golang.org/x/sync
-9. golang.org/x/sys
-10. golang.org/x/term
+5. github.com/moby/sys/signal
+6. github.com/opencontainers/go-digest
+7. github.com/opencontainers/image-spec
+8. github.com/opencontainers/runtime-spec
+9. golang.org/x/sync
+10. golang.org/x/sys
+11. golang.org/x/term
 
 ## 준비
 
@@ -180,7 +181,7 @@ gocker create [OPTIONS] IMAGE [COMMAND] [ARG...]
 | `-w` | 컨테이너 안의 작업 디렉터리. 절대 경로여야 하고, 없으면 만들어진다 |
 | `--entrypoint` | 이미지의 Entrypoint 대신 실행할 명령. 인자는 명령어 자리에 쓴다 |
 | `--rootfs` | 이미지 대신 쓸 로컬 rootfs 아카이브 경로. 지정하면 남은 인자는 모두 명령이다 |
-| `-t` | 가상 터미널(TTY) 할당. [알려진 한계](#알려진-한계) 참고 |
+| `-t` | 가상 터미널(TTY) 할당 |
 | `-h` | 도움말 출력 |
 
 ### Examples
@@ -200,9 +201,9 @@ gocker create --rootfs assets/alpine-minirootfs.tar.gz sh
 3. 레코드를 `CREATED` 상태로 저장한다. 이름이 있으면 중복을 검사한다.
 4. 번들 디렉터리를 만들고 이미지의 레이어를 차례로 푼다.
 5. 이미지 설정과 플래그를 합쳐 OCI 런타임 명세(`config.json`)를 만든다.
-6. 컨테이너를 끝까지 맡을 shim 프로세스를 띄운다. shim이 `runc create`를 실행하고, 컨테이너가 끝나면 종료 코드를 기록한다.
+6. 컨테이너를 끝까지 맡을 shim 프로세스를 띄운다. shim이 `runc create`를 실행하고, 컨테이너가 끝나면 종료 코드를 기록한다. `-t`면 가상 터미널도 shim이 유지한다.
 
-도중에 실패하면 만든 것을 역순으로 되돌린다. 컨테이너의 출력은 번들의 `container.log`에 기록된다.
+도중에 실패하면 만든 것을 역순으로 되돌린다. 컨테이너의 출력은 `-t`가 있든 없든 번들의 `container.log`에 기록된다.
 
 ---
 
@@ -299,6 +300,7 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 | `-i` | gocker의 표준 입력 | 현재 터미널 | 컨테이너의 종료 코드 |
 | `-t`, `-it` | 가상 터미널 | 가상 터미널 | 컨테이너의 종료 코드 |
 | `-d` | 연결하지 않음 | `container.log` | 0 (컨테이너의 종료 코드는 `ps -a`로 확인) |
+| `-d -t` | 가상 터미널. 아직 입력할 방법은 없다 | `container.log` | 위와 같음 |
 
 ### 종료 코드
 
@@ -674,8 +676,8 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 
 | 항목 | 현재 동작 |
 |---|---|
-| `create -t` 뒤의 `start`, `run -d -t` | 실패한다. shim이 아직 가상 터미널을 유지하지 않는다. `-t`는 포그라운드 `run`에서만 쓸 수 있다 |
-| shim이 강제로 죽은 컨테이너 | 계속 실행되고 `stop`, `rm`도 되지만 종료 코드는 기록되지 않는다 |
+| `run -d -t`, `create -t`로 만든 컨테이너 | 계속 실행되고 출력도 남지만, 실행 중인 컨테이너에 입력할 방법이 아직 없다 |
+| shim이 강제로 죽은 컨테이너 | 계속 실행되고 `stop`, `rm`도 되지만 종료 코드는 기록되지 않는다. `-t`로 만들었으면 터미널도 끊겨서, 셸처럼 터미널에서 입력을 읽는 프로그램은 끝나고 그 밖의 프로그램은 이후의 출력을 잃는다 |
 | 중지된 컨테이너 | 다시 시작할 수 없다 |
 | 포그라운드 `run` 중 SIGINT | 컨테이너에는 종료 신호(기본 SIGTERM)로 전달된다 |
 | Ctrl+C 뒤 유예 시간(2초) 중에 한 번 더 Ctrl+C | gocker가 즉시 끝나고 컨테이너가 남을 수 있다 |

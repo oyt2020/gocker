@@ -89,6 +89,22 @@ shim은 새 세션에서 실행되므로 사용자의 Ctrl+C나 터미널이 닫
 
 컨테이너가 1로 끝난 것과 gocker의 에러는 종료 코드만으로는 구분되지 않는다. gocker의 에러는 stderr에 `gocker:`로 시작하는 메시지가 붙는다.
 
+### 1.6 가상 터미널
+
+`-t`로 만든 컨테이너의 PTY master는 컨테이너를 맡은 프로세스가 쥔다. 포그라운드 `run`이면 gocker, `run -d`와 `create`면 shim이다. 둘은 같은 코드를 쓴다.
+
+| 상황 | 동작 |
+|---|---|
+| 컨테이너가 실행 중 (시작 전 포함) | master를 닫지 않고, 출력을 계속 읽어 터미널(shim은 `container.log`)로 옮긴다 |
+| 옮길 곳에 쓰지 못함 (디스크가 가득 참 등) | 그 출력은 버리고 계속 읽는다. 읽기를 멈추면 컨테이너까지 멈추기 때문이다 |
+| 컨테이너가 자기 쪽 터미널을 모두 닫음 | 끝으로 보지 않는다. `/dev/console`로 다시 열 수 있으므로 100ms마다 다시 확인한다 |
+| 컨테이너가 끝남 | 남은 출력을 마저 옮기고 master를 닫는다. 500ms 동안 더 나오지 않으면 그만둔다. 옮기는 데 걸린 시간은 세지 않는다 |
+
+남은 출력과 종료 코드 기록의 순서는 맡은 프로세스에 따라 다르다.
+
+- shim은 남은 출력을 먼저 옮긴다. 그래서 종료 코드가 보이는 순간에는 `container.log`도 완성되어 있다.
+- 포그라운드 `run`은 종료 코드를 먼저 기록한다. 출력을 받는 쪽(예: `| less`)이 멈춰 있으면 옮기는 일이 언제 끝날지 알 수 없다.
+
 ## 2. 실패 처리와 정리
 
 원칙: **레코드가 남아 있는 한 `rm`으로 다시 정리할 수 있어야 한다.**
@@ -100,13 +116,14 @@ shim은 새 세션에서 실행되므로 사용자의 Ctrl+C나 터미널이 닫
 | `run`에서 `start` 실패 | 컨테이너를 강제 삭제한다 |
 | shim이 결과를 알리기 전에 죽음 | 생성 실패로 보고 롤백한다. 에러에 shim의 종료 상태와 `shim.log`의 끝부분을 붙인다 |
 | gocker가 shim의 결과를 받기 전에 죽음 | shim이 runc 컨테이너를 지우고 끝난다. 레코드와 번들은 남고 `rm`으로 지울 수 있다 |
-| shim이 강제로 죽음 | 컨테이너는 계속 실행되고 `stop`, `rm`도 된다. 종료 코드는 기록되지 않는다 |
+| shim이 강제로 죽음 | 컨테이너는 계속 실행되고 `stop`, `rm`도 된다. 종료 코드는 기록되지 않는다. `-t`로 만들었으면 터미널이 끊긴다(SIGHUP, 입출력 실패) |
 | shim이 종료 코드를 기록하지 못함 | `shim.log`에 에러를 남기고 끝난다 |
 | `rm` | runc 컨테이너 → 번들 → 레코드 순서로 지운다 |
 | `rm` 도중 실패 | 거기서 멈추고 에러를 반환한다. 번들과 레코드는 남는다 |
 | `rm`에서 runc 컨테이너나 번들이 이미 없음 | 정상으로 본다. 다음 단계로 넘어간다 |
 | `--rm` 삭제 실패 | 에러로 보고한다. gocker는 컨테이너의 종료 코드가 아니라 1로 끝난다 |
 | 종료 코드는 얻었지만 레코드 기록 실패 | 에러로 보고한다. gocker는 1로 끝난다 (런타임은 종료 코드와 에러를 함께 반환한다) |
+| 가상 터미널의 출력을 다 옮기지 못함 | 종료 코드는 기록하고, 이유를 에러로 보고한다. 포그라운드 `run`이면 gocker가 1로 끝나고, shim이면 `shim.log`에 남긴다 |
 
 - "이미 없음"만 정상으로 본다. 그 밖의 이유로 지우지 못했는데 다음 단계로 넘어가지 않는다.
 - 정리 실패는 삼키지 않고 원래 에러에 합쳐서 반환한다.
@@ -213,8 +230,6 @@ ctx를 가장 먼저 확인한다. 취소로 runc가 죽으면 stderr의 내용�
 | `STOPPED` 컨테이너에 `start` | 거부 |
 | 정의되지 않은 플래그 | 거부 |
 
-거부하지 않기로 한 것: `create -t`, `run -d -t` ([설계 결정 기록](decisions.md)의 16번).
-
 ### 이미지 설정과 사용자 입력의 우선순위
 
 | 항목 | 규칙 |
@@ -248,6 +263,7 @@ ctx를 가장 먼저 확인한다. 취소로 runc가 죽으면 stderr의 내용�
 | `defaultCancelStopTimeout` | 2초 | [run.go](../pkg/runtime/run.go) | 포그라운드 취소에서 SIGTERM 뒤 대기 |
 | `defaultShimExitTimeout` | 5초 | [runtime/shim.go](../pkg/runtime/shim.go) | `stop`, `rm`에서 shim이 끝나기를 기다리는 시간 |
 | `watchInterval` | 10ms | [shim/lock.go](../pkg/shim/lock.go) | shim이 끝났는지 확인하는 주기 |
-| `ptyDrainTimeout` | 500ms | [run.go](../pkg/runtime/run.go) | 컨테이너 종료 뒤 남은 PTY 출력을 기다리는 시간 |
+| `ptyDrainTimeout` | 500ms | [terminal.go](../pkg/runtime/terminal.go) | 컨테이너 종료 뒤 남은 PTY 출력이 더 나오기를 기다리는 시간 (읽을 때마다 새로 센다) |
+| `ptyReopenInterval` | 100ms | [terminal.go](../pkg/runtime/terminal.go) | 컨테이너가 터미널을 모두 닫았을 때 다시 열었는지 확인하는 주기 |
 | `consoleMasterTimeout` | 5초 | [console_linux.go](../pkg/runc/console_linux.go) | `runc create` 뒤 PTY master 수신 대기 |
 | `minIDPrefixLen` | 4 | [resolve.go](../pkg/runtime/resolve.go) | ID 접두어로 인정하는 최소 길이 |

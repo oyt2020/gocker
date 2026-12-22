@@ -61,7 +61,7 @@ stateDiagram-v2
 | `start` 성공 | `RUNNING`, PID, `startedAt` |
 | `stop`이 종료를 확인 | `STOPPED` |
 | 포그라운드 `run`이 종료 상태를 수거 | `STOPPED`, `exitCode`, `finishedAt` |
-| shim이 종료 상태를 수거 (`run -d`, `create`로 만든 컨테이너) | 위와 같음 |
+| shim이 종료 상태를 수거 (`run -d`, `create`로 만든 컨테이너) | 위와 같음. 가상 터미널이 있으면 남은 출력을 `container.log`에 모두 옮긴 뒤에 쓴다 |
 | `rm` | 레코드 삭제 (가장 마지막에) |
 | `ps` | 쓰지 않음 |
 
@@ -69,6 +69,7 @@ stateDiagram-v2
 
 - `run -d`로 띄운 컨테이너가 스스로 끝나면 shim이 `STOPPED`와 종료 코드를 기록한다. gocker 명령을 실행하지 않아도 레코드가 맞는다.
 - `stop`이 기록하는 `STOPPED`에는 종료 코드가 없다. 종료 코드는 부모 프로세스가 이어서 채운다. `stop`은 shim이 기록을 마칠 때까지 기다린 뒤 반환한다.
+- `run -d`와 `create`로 만든 컨테이너는 종료 코드가 보이는 순간 `container.log`도 완성되어 있다.
 - shim이 강제로 죽은 뒤에 컨테이너가 끝나면 **레코드는 `RUNNING`인 채로 남는다.** `ps -a`는 runc 관측에 따라 `STOPPED`로 보여 준다. 그 컨테이너에 `stop`을 호출하면 신호를 보내지 않고 레코드만 `STOPPED`로 맞춘다.
 - `rm`은 관측한 상태로 판단하므로, 레코드가 `RUNNING`이어도 실제로 끝났으면 `-f` 없이 지울 수 있다.
 
@@ -184,6 +185,8 @@ stateDiagram-v2
 | shim이 죽음 (컨테이너는 계속 실행) | `RUNNING` | `running` | `RUNNING` |
 | 프로세스 종료 | `RUNNING` | `stopped` | `STOPPED` |
 | `stop` 호출 | `STOPPED` (`exitCode` 없음) | `stopped` | `STOPPED` |
+
+`-t`로 만든 컨테이너는 shim이 죽을 때 터미널이 끊긴다. 셸처럼 터미널에서 입력을 읽는 프로그램은 그때 함께 끝나서 두 번째 줄로 바로 넘어간다.
 
 **실행 중 전원이 갑자기 꺼짐**
 

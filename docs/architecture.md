@@ -11,7 +11,7 @@ Gocker는 **상주 데몬이 없는 CLI**다. 명령 한 번이 프로세스 한
 
 - 컨테이너에 대한 모든 사실은 디스크(`/var/lib/gocker`)와 runc가 가지고 있다. gocker는 메모리에 아무것도 유지하지 않는다.
 - 서로 다른 gocker 프로세스가 같은 컨테이너를 동시에 건드릴 수 있으므로, 파일 잠금으로 직렬화한다.
-- 컨테이너보다 gocker가 먼저 끝나는 경우(`create`, `run -d`)에는 그 뒤의 일을 맡을 프로세스를 컨테이너마다 하나씩 남긴다. 이것이 shim이고, 컨테이너가 끝나면 종료 코드를 기록하고 함께 끝난다.
+- 컨테이너보다 gocker가 먼저 끝나는 경우(`create`, `run -d`)에는 그 뒤의 일을 맡을 프로세스를 컨테이너마다 하나씩 남긴다. 이것이 shim이다. 가상 터미널이 있으면 유지하고, 컨테이너가 끝나면 종료 코드를 기록하고 함께 끝난다.
 
 ## 2. 구성 요소
 
@@ -61,9 +61,10 @@ flowchart TD
 | 파일 | 내용 |
 |---|---|
 | [runtime.go](../pkg/runtime/runtime.go) | 인터페이스, `Create`, `start`, `remove`, `get`, `observe`, `List` |
-| [run.go](../pkg/runtime/run.go) | `Run`, 터미널 실행, 종료 대기, 취소 시 종료 절차, 종료 코드 기록 |
+| [run.go](../pkg/runtime/run.go) | `Run`, 종료 대기, 취소 시 종료 절차, 종료 코드 기록 |
 | [stop.go](../pkg/runtime/stop.go) | `stop`과 종료 확인 보조 함수 |
 | [shim.go](../pkg/runtime/shim.go) | shim 프로세스의 본체(`Shim`), `stop`과 `rm`이 shim을 기다리는 규칙 |
+| [terminal.go](../pkg/runtime/terminal.go) | 가상 터미널의 master 쪽. 컨테이너가 끝날 때까지 출력을 옮긴다. 포그라운드 `run`과 shim이 함께 쓴다 |
 | [resolve.go](../pkg/runtime/resolve.go) | 공개 메서드(`Start`, `Stop`, `Delete`, `Get`)와 컨테이너 참조 해석 |
 | [rollback.go](../pkg/runtime/rollback.go) | 역순 롤백 추적기 |
 | [state.go](../pkg/runtime/state.go) | `store`의 메타데이터와 상태 타입을 별칭으로 노출 |
@@ -156,6 +157,7 @@ sequenceDiagram
 | `run -t` | 콘솔 소켓으로 PTY master를 받아 컨테이너가 끝날 때까지 쥐고 있는다. 입력과 출력을 복사하는 고루틴이 master와 터미널을 잇는다 |
 | `run -d` | `Adopt`, `runc create`, `Wait`를 shim이 한다. gocker는 시작 후 ID를 출력하고 바로 반환한다 (아래 그림) |
 | `create` + `start` | `run -d`의 앞부분과 `runc start`를 서로 다른 gocker 프로세스가 나눠서 한다 |
+| `run -d -t`, `create -t` | `run -t`에서 gocker가 하는 일을 shim이 한다. PTY master를 컨테이너가 끝날 때까지 쥐고 출력을 `container.log`로 옮긴다. 입력은 아직 연결하지 않는다 |
 
 ### 백그라운드 `run -d`
 
@@ -192,8 +194,11 @@ sequenceDiagram
 | `run -i` (포그라운드) | gocker의 stdin 파일을 그대로 물려준다 | 위와 같음 |
 | `run -t`, `run -it` | PTY (gocker가 stdin을 master로 복사) | PTY (gocker가 master를 stdout으로 복사) |
 | `run -d`, `create` | `/dev/null` | `container.log` |
+| `run -d -t`, `create -t` | PTY (아직 입력하는 쪽이 없다) | PTY (shim이 master를 `container.log`로 복사) |
 
 TTY가 아닌 경로에서는 복사 고루틴을 두지 않고 파일 디스크립터를 직접 물려준다. gocker가 끝나도 컨테이너의 출력이 끊기지 않고, 입력의 끝(EOF)이 자연스럽게 전달된다.
+
+TTY가 있는 경로에서는 master를 쥔 프로세스가 출력을 계속 읽어야 한다. 커널은 약 19KB까지만 쌓아 두므로, 읽지 않으면 컨테이너가 출력하다가 멈춘다. 자세한 규칙은 [운영 정책](policies.md)의 1.6에 있다.
 
 ## 8. 테스트 구조
 
