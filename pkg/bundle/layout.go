@@ -14,6 +14,9 @@ const (
 	// StateDirName : 컨테이너 메타데이터(레코드, 잠금 파일)가 저장되는 디렉터리 이름. 번들과 분리되어 store 패키지가 소유한다.
 	StateDirName = "state"
 
+	// ImagesDirName : 내려받은 이미지(OCI Image Layout)가 저장되는 디렉터리 이름. image 패키지가 소유한다.
+	ImagesDirName = "images"
+
 	// RootFSDirName : Bundle 디렉터리에 저장되는 RootFS 디렉터리 이름 (OCI Bundle 주요 폴더)
 	RootFSDirName = "rootfs"
 
@@ -51,6 +54,11 @@ func (l *Layout) ContainersDir() string {
 // StateDir : /var/lib/gocker/state 반환 (메타데이터 저장소 루트)
 func (l *Layout) StateDir() string {
 	return filepath.Join(l.rootDir, StateDirName)
+}
+
+// ImagesDir : /var/lib/gocker/images 반환 (이미지 저장소 루트)
+func (l *Layout) ImagesDir() string {
+	return filepath.Join(l.rootDir, ImagesDirName)
 }
 
 // BundleDir : /var/lib/gocker/containers/<container-id> 반환
