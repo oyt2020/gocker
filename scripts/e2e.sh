@@ -200,6 +200,16 @@ else
   FAILED+=("시그널 테스트 후 컨테이너가 남음")
 fi
 
+# --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---
+# 익명 다운로드 횟수 제한이 있는 Docker Hub 대신 quay.io의 작은 이미지를 쓴다
+E2E_IMG=quay.io/prometheus/busybox:latest
+expect_contains "pull" "다운로드 완료" $GOCKER pull $E2E_IMG
+expect_contains "pull 후 images에 존재" "$E2E_IMG" $GOCKER images
+expect_contains "다시 pull하면 최신 상태" "이미 최신입니다" $GOCKER pull $E2E_IMG
+expect_contains "rmi" "$E2E_IMG 삭제" $GOCKER rmi $E2E_IMG
+expect_exit "삭제한 이미지를 다시 rmi하면 실패" 1 $GOCKER rmi $E2E_IMG
+expect_exit "존재하지 않는 태그 pull은 실패" 1 $GOCKER pull quay.io/prometheus/busybox:gocker-no-such-tag
+
 # --- 결과 ---
 echo
 if [ ${#FAILED[@]} -eq 0 ]; then

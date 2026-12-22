@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gocker 전체 명령어 / 플래그 테스트 (root 필요). 결과는 $OUT/results.tsv 에 한 줄씩 기록한다.
 # 사용법: go build -o gocker . && sudo bash scripts/fulltest.sh
-# 필요한 것: runc, containerd(ctr), jq, script(1), assets/alpine-minirootfs.tar.gz. 다른 gocker 컨테이너가 없는 호스트에서 실행할 것 (기존 컨테이너를 모두 지운다).
+# 필요한 것: runc, containerd(ctr), jq, script(1), 네트워크, assets/alpine-minirootfs.tar.gz. 다른 gocker 컨테이너가 없는 호스트에서 실행할 것 (기존 컨테이너를 모두 지운다).
 # 실패해도 멈추지 않고 끝까지 진행한다.
 set -u
 set -a   # 이후 대입하는 변수는 모두 export: 테스트 명령 문자열(서브셸)에서 참조할 수 있도록
@@ -347,27 +347,36 @@ $G rm $MK >/dev/null 2>&1
 t M20 $S "모두 삭제한 뒤 저장소/번들/runc 에 남은 것 없음" 0 '' 'eq "$(ls $ROOT/state | wc -l)" 0 && eq "$(ls $ROOT/containers | wc -l)" 0 && eq "$(runc list -q | wc -l)" 0'
 clean
 
+############################################################ 이미지 (레지스트리와 로컬 저장소. containerd를 쓰지 않는다)
+S=이미지
+TMO=180 t D02 $S "pull docker.io/library/alpine:latest" 0 '다운로드 완료|이미 최신' '$G pull docker.io/library/alpine:latest'
+TMO=180 t D03 $S "pull alpine:latest (짧은 이름)"      0 '이미 최신입니다' '$G pull alpine:latest'
+TMO=180 t D04 $S "pull --platform=linux/amd64"         0 '' '$G pull --platform=linux/amd64 docker.io/library/busybox:latest'
+TMO=180 t D05 $S "pull 다른 레지스트리 (quay.io)"      0 '' '$G pull quay.io/prometheus/busybox:latest'
+TMO=180 t D06 $S "pull --platform=linux/arm64"         0 'linux/arm64' '$G pull --platform=linux/arm64 quay.io/prometheus/busybox:latest'
+t D07 $S "pull: 이미지 미지정은 실패"                 nz '' '$G pull'
+t D08 $S "pull: 이미지 두 개는 실패"                  nz '' '$G pull docker.io/library/alpine:latest docker.io/library/busybox:latest'
+TMO=120 t D09 $S "pull: 존재하지 않는 이미지는 실패"   nz '비공개 이미지' '$G pull docker.io/library/gocker-no-such-image-xyz:latest'
+t D10 $S "pull -h"                                    0 'Usage: gocker pull' '$G pull -h'
+t D11 $S "images"                                     0 'alpine' '$G images'
+t D12 $S "images --name library/busybox (필터)"       0 '' 'out=$($G images --name library/busybox); echo "$out"; echo "$out" | grep -q busybox && ! echo "$out" | grep -q alpine'
+t D13 $S "images --platform=linux/amd64"              0 '' 'out=$($G images --platform=linux/amd64); echo "$out"; echo "$out" | grep -q alpine && ! echo "$out" | grep -q quay.io'
+t D14 $S "images: 호스트와 다른 플랫폼은 불일치로 표시" 0 '불일치.*linux/arm64' '$G images --name quay.io'
+t D15 $S "images: 추가 인자는 실패"                   nz '' '$G images extra'
+t D16 $S "images -h"                                  0 'Usage: gocker images' '$G images -h'
+t D17 $S "rmi 이름으로 삭제"                          0 '' '$G rmi quay.io/prometheus/busybox && ! $G images | grep -q quay.io'
+t D18 $S "rmi 이미지 ID로 삭제"                       0 '' '$G rmi $($G images --name library/busybox | awk "NR==2{print \$2}") && ! $G images | grep -q busybox'
+t D19 $S "rmi: 없는 이미지는 실패"                    nz 'image not found' '$G rmi gocker-no-such-image-xyz'
+t D34 $S "rmi: 이미지 미지정은 실패"                  nz '' '$G rmi'
+t D35 $S "rmi -h"                                     0 'Usage: gocker rmi' '$G rmi -h'
+t D36 $S "pull --ns, --snapshotter 는 없는 플래그"    0 '' '! $G pull --ns x alpine && ! $G pull --snapshotter overlayfs alpine'
+
 ############################################################ containerd 를 쓰는 명령 (성공/실패만 기록)
 S=containerd
 t D01 $S "version"                                    0 'containerd version' '$G version'
-TMO=180 t D02 $S "pull docker.io/library/alpine:latest" 0 '' '$G pull docker.io/library/alpine:latest'
-TMO=180 t D03 $S "pull alpine:latest (짧은 이름)"      0 '' '$G pull alpine:latest'
-TMO=180 t D04 $S "pull --platform=linux/amd64"         0 '' '$G pull --platform=linux/amd64 docker.io/library/busybox:latest'
-TMO=180 t D05 $S "pull --snapshotter=overlayfs"        0 '' '$G pull --snapshotter=overlayfs docker.io/library/busybox:latest'
-TMO=180 t D06 $S "pull --ns gocker-test"               0 '' '$G pull --ns gocker-test docker.io/library/alpine:latest'
-t D07 $S "pull: 이미지 미지정은 실패"                 nz '' '$G pull'
-t D08 $S "pull: 이미지 두 개는 실패"                  nz '' '$G pull docker.io/library/alpine:latest docker.io/library/busybox:latest'
-TMO=120 t D09 $S "pull: 존재하지 않는 이미지는 실패"   nz '' '$G pull docker.io/library/gocker-no-such-image-xyz:latest'
-t D10 $S "pull -h"                                    0 'Usage: gocker pull' '$G pull -h'
-t D11 $S "images"                                     0 'alpine' '$G images'
-t D12 $S "images --name busybox (필터)"               0 '' 'out=$($G images --name busybox); echo "$out"; echo "$out" | grep -q busybox && ! echo "$out" | grep -q alpine'
-t D13 $S "images --platform=linux/amd64"              0 'alpine' '$G images --platform=linux/amd64'
-t D14 $S "images --ns gocker-test"                    0 'alpine' '$G images --ns gocker-test'
-t D15 $S "images: 추가 인자는 실패"                   nz '' '$G images extra'
-t D16 $S "images -h"                                  0 'Usage: gocker images' '$G images -h'
 
-# exec 대상: gocker run 은 runc 컨테이너를 만들기 때문에, containerd 컨테이너는 ctr 로 직접 만든다
-TMO=120 t D20 $S "(준비) ctr 로 containerd 컨테이너 gk-exec 실행" 0 '' 'ctr -n default run -d docker.io/library/alpine:latest gk-exec sleep 3000 && ctr -n default task ls'
+# exec 대상: gocker run 은 runc 컨테이너를 만들기 때문에, containerd 컨테이너는 ctr 로 직접 만든다 (이미지도 ctr 로 따로 받는다)
+TMO=180 t D20 $S "(준비) ctr 로 containerd 컨테이너 gk-exec 실행" 0 '' 'ctr -n default images pull docker.io/library/alpine:latest >/dev/null && ctr -n default run -d docker.io/library/alpine:latest gk-exec sleep 3000 && ctr -n default task ls'
 EXEC_READY=$RC
 if [ "$EXEC_READY" -eq 0 ]; then
   t D21 $S "exec: 명령 실행"                           0 '^exec-ok$' '$G exec gk-exec echo exec-ok'
@@ -380,7 +389,7 @@ if [ "$EXEC_READY" -eq 0 ]; then
 else
   for n in 21 22 23 24 25 26 27; do blocked "D$n" $S "exec 테스트 $n" "gocker exec gk-exec ..." "D20 (containerd 컨테이너 준비) 실패로 실행하지 못함"; done
 fi
-TMO=120 t D28 $S "(준비) ctr 로 gocker-test 네임스페이스에 gk-exec2 실행" 0 '' 'ctr -n gocker-test run -d docker.io/library/alpine:latest gk-exec2 sleep 3000'
+TMO=180 t D28 $S "(준비) ctr 로 gocker-test 네임스페이스에 gk-exec2 실행" 0 '' 'ctr -n gocker-test images pull docker.io/library/alpine:latest >/dev/null && ctr -n gocker-test run -d docker.io/library/alpine:latest gk-exec2 sleep 3000'
 if [ "$RC" -eq 0 ]; then
   t D29 $S "exec --ns gocker-test"                     0 '^ns-ok$' '$G exec --ns gocker-test gk-exec2 echo ns-ok'
 else
@@ -405,7 +414,7 @@ t X01 $S "(준비) containerd 중지됨"                   0 '' '! systemctl is-
 t X02 $S "containerd 없이 run --rm"                   0 '^no-ctd$' '$G run --rm alpine echo no-ctd'
 t X03 $S "containerd 없이 create → start → ps → stop → rm" 0 '' 'id=$($G create alpine sleep 300) && $G start $id && $G ps -q | grep -q $id && $G stop -t 1 $id && $G rm $id && gone $id'
 t X04 $S "containerd 없이 version (gocker 버전은 출력)" 0 'gocker version' '$G version'
-t X05 $S "containerd 없이 pull 은 실패"               nz '' '$G pull docker.io/library/alpine:latest'
+TMO=180 t X05 $S "containerd 없이 rmi → pull → images"  0 'library/alpine' '$G rmi alpine >/dev/null; $G pull alpine >/dev/null && $G images'
 restore_containerd
 clean
 
