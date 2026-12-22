@@ -35,6 +35,12 @@ stop43(){ # SIGTERM을 받으면 43으로 끝나는 컨테이너를 stop하고, 
   $G stop -t 10 "$id" >/dev/null && eq "$(ec "$id")" 43
 }
 rmgone(){ local id; id=$($G run -d alpine sleep 300) && $G rm -f "$id" >/dev/null && gone "$id"; }
+scope43(){ # systemd가 shim이 속한 cgroup 전체를 정리하는 상황(시스템 종료, 로그아웃). 컨테이너가 스스로 정리하고 43으로 끝나야 한다
+  local u=gk-scope-$BASHPID id
+  id=$(systemd-run --quiet --scope --unit="$u" -p SendSIGHUP=yes $G run -d alpine sh -c 'trap "exit 43" TERM; echo READY; while :; do sleep 0.05; done') || return 1
+  until clog "$id" | grep -q READY; do sleep 0.02; done
+  systemctl stop "$u.scope"; waitec "$id" && eq "$(ec "$id")" 43
+}
 gone()  {
   [ ! -e "$ROOT/state/$1.json" ] || { echo "record remains"; return 1; }
   [ ! -e "$ROOT/state/$1.lock" ] || { echo "lock file remains"; return 1; }
@@ -386,6 +392,7 @@ t H10 $S "rm -f 가 반환하면 shim도 없음 (20번, 4개씩 동시에)" 0 ''
 t H11 $S "시작하지 않은 컨테이너도 shim이 맡고, rm 하면 끝남" 0 '' 'id=$($G create alpine sleep 300) && shimof $id && $G rm $id && gone $id'
 t H12 $S "터미널이 닫혀도 백그라운드 컨테이너는 계속 실행" 0 '' 'script -qec "$G run -d --name h-tty alpine sleep 300" /dev/null >/dev/null && sleep 0.5 && id=$(idof h-tty) && eq "$(obs $id)" RUNNING && shimof $id && $G stop -t 1 $id && eq "$(ec $id)" 137'
 t H13 $S "shim에 SIGTERM → 컨테이너가 정리하고 종료 코드 기록" 0 'TRAP-TERM' 'id=$($G run -d alpine sh -c "$TRAPCMD") && sleep 0.5 && kill -TERM $(shimof $id) && waitec $id && clog $id && eq "$(ec $id)" 43 && sleep 0.2 && ! shimof $id'
+t H21 $S "systemd가 shim의 cgroup을 정리해도 컨테이너가 스스로 정리하고 끝남 (20번)" 0 '' 'par 20 scope43'
 t H14 $S "shim이 강제로 죽어도 컨테이너는 실행되고 stop, rm 가능" 0 '' 'id=$($G run -d alpine sleep 300) && kill -KILL $(shimof $id) && sleep 0.3 && eq "$(obs $id)" RUNNING && $G stop -t 1 $id && eq "$(st $id)" STOPPED && eq "$(ec $id)" none && $G rm $id && gone $id'
 t H15 $S "만들지 못한 컨테이너는 shim을 남기지 않음"     0 '' 's=$(snap); ! $G run -d alpine /no/such/binary && ! $G create alpine /no/such/binary && eq "$(snap)" "$s"'
 t H16 $S "셸이 잡고 있던 잠금 파일이 shim에 넘어가지 않음" 0 '' 'f=$OUT/h16.lock; exec 9>$f; flock 9; id=$($G run -d alpine sleep 300); exec 9>&-; flock -n $f true && $G rm -f $id'
