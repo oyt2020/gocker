@@ -7,8 +7,11 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/oyt2020/gocker/pkg/bundle"
 	"github.com/oyt2020/gocker/pkg/cli"
 	ctd "github.com/oyt2020/gocker/pkg/containerd"
+	"github.com/oyt2020/gocker/pkg/image"
+	"github.com/oyt2020/gocker/pkg/registry"
 	"github.com/oyt2020/gocker/pkg/runtime"
 )
 
@@ -24,12 +27,15 @@ func main() {
 	// 1. Phase 2 OCI / runc 기반 독립 런타임 초기화
 	rt := runtime.NewContainerRuntime(nil, nil, nil, nil, nil)
 
-	// 2. containerd 클라이언트 지연 생성 함수 (pull, images, exec, version 호출 시에만 온디맨드 연결)
+	// 2. 이미지 저장소와 레지스트리 클라이언트 (containerd를 쓰지 않는다)
+	images := image.NewManager(image.NewStore(bundle.NewLayout("").ImagesDir()), registry.NewClient(nil))
+
+	// 3. containerd 클라이언트 지연 생성 함수 (exec, version 호출 시에만 온디맨드 연결)
 	ctdSupplier := func() (*ctd.Client, error) {
 		return ctd.NewClient(defaultContainerdSocket)
 	}
 
-	dispatcher := cli.NewDispatcher(rt, ctdSupplier)
+	dispatcher := cli.NewDispatcher(rt, images, ctdSupplier)
 
 	if err := dispatcher.Execute(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "gocker: %v\n", err)

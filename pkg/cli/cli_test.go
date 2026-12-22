@@ -102,7 +102,7 @@ func (m *mockRuntime) Get(ctx context.Context, id string) (*runtime.ContainerMet
 
 func TestDispatcher_UnknownAndHelp(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 
 	// Empty args
 	if err := d.Execute(context.Background(), []string{}); err != nil {
@@ -133,7 +133,7 @@ func TestDispatcher_PsAndLifecycle(t *testing.T) {
 			},
 		},
 	}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 
 	// gocker ps
 	if err := d.Execute(context.Background(), []string{"ps"}); err != nil {
@@ -173,7 +173,7 @@ func TestDispatcher_PsAndLifecycle(t *testing.T) {
 // CLI는 컨테이너 참조를 해석하지 않는다: 여러 대상을 순서대로 넘기고, 런타임 에러가 나면 거기서 멈춘다
 func TestDispatcher_PassesTargetsThroughAndStopsOnError(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 
 	if err := d.Execute(context.Background(), []string{"rm", "-f", "c8a1", "box-2", "../etc"}); err != nil {
 		t.Fatalf("rm failed: %v", err)
@@ -194,7 +194,7 @@ func TestDispatcher_PassesTargetsThroughAndStopsOnError(t *testing.T) {
 
 func TestDispatcher_CreateDelegatesIDAndImage(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 
 	if err := d.Execute(context.Background(), []string{"create", "--name", "box", "alpine", "echo", "hi"}); err != nil {
 		t.Fatalf("create failed: %v", err)
@@ -216,7 +216,7 @@ func TestDispatcher_CreateDelegatesIDAndImage(t *testing.T) {
 
 func TestDispatcher_RunStdioPolicy(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 
 	// detach: 출력 대상을 지정하지 않아야 한다 (런타임이 container.log로 기록)
 	if err := d.Execute(context.Background(), []string{"run", "-d", "alpine", "sleep", "1"}); err != nil {
@@ -249,7 +249,7 @@ func TestDispatcher_RunStdioPolicy(t *testing.T) {
 // -i: TTY가 없어도 표준 입력을 컨테이너에 연결한다. detach에서는 연결하지 않는다.
 func TestDispatcher_RunInteractiveStdin(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 	ctx := context.Background()
 
 	if err := d.Execute(ctx, []string{"run", "-i", "--rm", "alpine", "cat"}); err != nil {
@@ -277,7 +277,7 @@ func TestDispatcher_RunInteractiveStdin(t *testing.T) {
 // -d --rm: 시작 직후 삭제되는 컨테이너를 만들지 않도록 런타임을 호출하기 전에 거부한다
 func TestDispatcher_RunRejectsDetachWithRm(t *testing.T) {
 	rt := &mockRuntime{}
-	d := NewDispatcher(rt, nil)
+	d := NewDispatcher(rt, nil, nil)
 
 	if err := d.Execute(context.Background(), []string{"run", "-d", "--rm", "alpine", "sleep", "1"}); err == nil {
 		t.Fatalf("expected error for run -d --rm")
@@ -295,7 +295,7 @@ func TestDispatcher_ContainerdSupplierLazy(t *testing.T) {
 		return nil, fmt.Errorf("mock error")
 	}
 
-	d := NewDispatcher(rt, supplier)
+	d := NewDispatcher(rt, &mockImages{}, supplier)
 
 	// Running ps shouldn't call containerd supplier!
 	if err := d.Execute(context.Background(), []string{"ps"}); err != nil {
@@ -305,9 +305,19 @@ func TestDispatcher_ContainerdSupplierLazy(t *testing.T) {
 		t.Fatalf("expected supplier not called for ps command")
 	}
 
-	// Running pull should trigger supplier
-	_ = d.Execute(context.Background(), []string{"pull", "alpine"})
+	// 이미지 명령도 containerd 없이 동작해야 한다
+	for _, args := range [][]string{{"pull", "alpine"}, {"images"}, {"rmi", "alpine"}} {
+		if err := d.Execute(context.Background(), args); err != nil {
+			t.Fatalf("%v failed: %v", args, err)
+		}
+		if supplierCalled {
+			t.Fatalf("expected supplier not called for %v", args)
+		}
+	}
+
+	// Running version should trigger supplier
+	_ = d.Execute(context.Background(), []string{"version"})
 	if !supplierCalled {
-		t.Fatalf("expected supplier called for pull command")
+		t.Fatalf("expected supplier called for version command")
 	}
 }

@@ -5,17 +5,19 @@ import (
 	"fmt"
 
 	ctd "github.com/oyt2020/gocker/pkg/containerd"
+	"github.com/oyt2020/gocker/pkg/image"
 	"github.com/oyt2020/gocker/pkg/runtime"
 )
 
 // Dispatcher CLI 서브커맨드 라우터
 type Dispatcher struct {
 	rt          runtime.ContainerRuntime    // 새로 생성된 runtime 패키지 클라이언트
+	images      image.Manager               // 이미지 저장소와 레지스트리
 	ctdSupplier func() (*ctd.Client, error) // containerd 클라이언트 연결 함수 (containerd.NewClient)
 }
 
 // NewDispatcher Dispatcher 생성자
-func NewDispatcher(rt runtime.ContainerRuntime, ctdSupplier func() (*ctd.Client, error)) *Dispatcher {
+func NewDispatcher(rt runtime.ContainerRuntime, images image.Manager, ctdSupplier func() (*ctd.Client, error)) *Dispatcher {
 	if ctdSupplier == nil {
 		ctdSupplier = func() (*ctd.Client, error) {
 			return ctd.NewClient("")
@@ -23,6 +25,7 @@ func NewDispatcher(rt runtime.ContainerRuntime, ctdSupplier func() (*ctd.Client,
 	}
 	return &Dispatcher{
 		rt:          rt,
+		images:      images,
 		ctdSupplier: ctdSupplier,
 	}
 }
@@ -54,6 +57,8 @@ func (d *Dispatcher) Execute(ctx context.Context, args []string) error {
 		return d.handleExec(ctx, cmdArgs)
 	case "pull":
 		return d.handlePull(ctx, cmdArgs)
+	case "rmi":
+		return d.handleRmi(ctx, cmdArgs)
 	case "images":
 		return d.handleImages(ctx, cmdArgs)
 	case "version":
@@ -76,9 +81,11 @@ func (d *Dispatcher) printUsage() {
 	fmt.Println("  stop        실행 중인 하나 이상의 컨테이너 중지")
 	fmt.Println("  ps          컨테이너 목록 출력")
 	fmt.Println("  rm          하나 이상의 컨테이너 및 번들 삭제")
-	fmt.Println("\n이미지 및 Task 관리 (Phase 1 containerd 기반):")
+	fmt.Println("\n이미지 관리 (레지스트리와 로컬 저장소):")
 	fmt.Println("  pull        원격 레지스트리에서 이미지 다운로드")
 	fmt.Println("  images      로컬에 다운로드된 이미지 목록 출력")
+	fmt.Println("  rmi         하나 이상의 로컬 이미지 삭제")
+	fmt.Println("\nTask 관리 (Phase 1 containerd 기반):")
 	fmt.Println("  exec        실행 중인 컨테이너 내부에서 새로운 프로세스 실행")
 	fmt.Println("  version     Gocker 및 런타임 버전 정보 출력")
 	fmt.Println("\n특정 명령어에 대한 자세한 사용법은 'gocker <command> -h'를 실행하세요.")
