@@ -34,6 +34,13 @@ stop43(){ # SIGTERM을 받으면 43으로 끝나는 컨테이너를 stop하고, 
   until clog "$id" | grep -q READY; do sleep 0.02; done
   $G stop -t 10 "$id" >/dev/null && eq "$(ec "$id")" 43
 }
+hup43(){ # 포그라운드 run의 프로세스 그룹에 SIGHUP을 연달아 보낸다 (sudo와 셸이 창이 닫힐 때 하는 일)
+  local n=r-hup-$BASHPID p rc
+  setsid $G run --rm --name "$n" alpine sh -c 'trap "exit 43" TERM; echo READY; while :; do sleep 0.05; done' >"$OUT/$n.out" 2>&1 & p=$!
+  until grep -q READY "$OUT/$n.out"; do sleep 0.02; done
+  kill -HUP -- -$p; for d in 0.001 0.003 0.01 0.03 0.1; do sleep $d; kill -HUP -- -$p 2>/dev/null; done
+  wait $p; rc=$?; eq "$rc" 43 && eq "$(idof "$n")" "" || { cat "$OUT/$n.out"; return 1; }
+}
 rmgone(){ local id; id=$($G run -d alpine sleep 300) && $G rm -f "$id" >/dev/null && gone "$id"; }
 scope43(){ # systemd가 shim이 속한 cgroup 전체를 정리하는 상황(시스템 종료, 로그아웃). 컨테이너가 스스로 정리하고 43으로 끝나야 한다
   local u=gk-scope-$BASHPID id
@@ -41,6 +48,13 @@ scope43(){ # systemd가 shim이 속한 cgroup 전체를 정리하는 상황(시�
   until clog "$id" | grep -q READY; do sleep 0.02; done
   systemctl stop "$u.scope"; waitec "$id" && eq "$(ec "$id")" 43
 }
+closetty(){ # closetty <이름> <gocker run 인자...> : 터미널에서 실행하다가 창을 닫는다. script가 죽으면 커널이 그 터미널의 gocker에 SIGHUP을 보낸다
+  local name=$1 p; shift
+  script -qec "$G run --name $name $*" /dev/null >"$OUT/$name.tty" 2>&1 </dev/null & p=$!
+  for _ in $(seq 100); do [ "$(obs "$(idof "$name")")" = RUNNING ] && break; sleep 0.05; done
+  sleep 0.3; kill -KILL $p                                               # 컨테이너 안의 셸이 trap을 설치할 시간을 준 뒤 닫는다
+}
+waitfg(){ for _ in $(seq 100); do pgrep -f "gocker run --name $1 " >/dev/null || return 0; sleep 0.05; done; echo "gocker still running"; return 1; }
 gone()  {
   [ ! -e "$ROOT/state/$1.json" ] || { echo "record remains"; return 1; }
   [ ! -e "$ROOT/state/$1.lock" ] || { echo "lock file remains"; return 1; }
@@ -265,6 +279,13 @@ t R51 $S "-w: 상대 경로는 거부"                       nz 'absolute path' 
 t R52 $S "--entrypoint: 인자는 Entrypoint 뒤에 붙음"  0 '^a b$' '$G run --rm --entrypoint /bin/echo alpine a b'
 t R53 $S "--entrypoint 만 주면 기본 명령(/bin/sh)을 쓰지 않음" 0 '^root$' '$G run --rm --entrypoint /usr/bin/whoami alpine'
 t R54 $S "--entrypoint \"\" 에 명령도 없으면 거부"     nz 'no command specified' '$G run --rm --entrypoint "" alpine'
+# 터미널 창이 닫히면 Ctrl+C와 같이 컨테이너를 중지하고 정리한다. HUPCMD는 정리하는 데 0.5초가 걸리는 컨테이너다
+HUPCMD='trap "sleep 0.5; exit 43" TERM; while :; do sleep 0.1; done'
+t R55 $S "터미널 창이 닫히면 컨테이너가 정리하고 종료 코드 기록" 0 '' 'closetty r-hup alpine sh -c "\"\$HUPCMD\"" && waitfg r-hup && id=$(idof r-hup) && eq "$(st $id)" STOPPED && eq "$(ec $id)" 43'
+SNAP=$(snap)
+t R56 $S "터미널 창이 닫혀도 --rm 이 동작 (TTY 없음, -it)"  0 '' 'closetty r-hup2 --rm alpine sleep 300 & closetty r-hup3 -it --rm alpine sh & wait; waitfg r-hup2 && waitfg r-hup3 && eq "$(snap)" "$SNAP"'
+t R57 $S "SIGHUP이 연달아 와도 정리를 마침 (20번)"       0 '' 'par 20 hup43'
+t R58 $S "nohup 으로 실행하면 SIGHUP에 멈추지 않음"      0 '^done$' 'nohup $G run --rm --name r-nohup alpine sh -c "sleep 1.5; echo done" & p=$!; sleep 0.8; kill -HUP $p; wait $p'
 # 포그라운드 컨테이너를 밖에서 stop → 포그라운드 gocker는 128+SIGKILL=137로 종료
 $G run --name r-fg alpine sleep 300 >"$OUT/R39.bg" 2>&1 </dev/null &
 FG_JOB=$!

@@ -226,6 +226,8 @@ fg_signal "run 중 SIGTERM → 컨테이너가 정리 후 종료 (7)" e2e-fg-ter
 run_case "SIGTERM 으로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-term
 fg_signal "run 중 SIGINT → 컨테이너가 정리 후 종료 (7)" e2e-fg-int INT 7 TRAP-HANDLED "$ALPINE" sh -c "$TRAP_SH"
 run_case "SIGINT 로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-int
+fg_signal "run 중 SIGHUP(터미널 창이 닫힘) → 컨테이너가 정리 후 종료 (7)" e2e-fg-hup HUP 7 TRAP-HANDLED "$ALPINE" sh -c "$TRAP_SH"
+run_case "SIGHUP 으로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-hup
 # sleep은 PID 1이라 SIGTERM을 무시한다 → 유예 시간 뒤 SIGKILL → 137
 fg_signal "run 중 SIGTERM, 컨테이너가 무시 → SIGKILL (137)" e2e-fg-kill TERM 137 '' "$ALPINE" sleep 300
 run_case "SIGKILL 로 끝난 컨테이너는 -f 없이 rm" $GOCKER rm e2e-fg-kill
