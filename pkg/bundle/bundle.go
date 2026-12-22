@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,7 @@ type Bundle struct {
 
 // BundleManager : Bundle 디렉터리 관리 인터페이스
 type BundleManager interface {
-	Create(id string, rootfsTarPath string) (*Bundle, error)
+	Create(ctx context.Context, id string, rootfsTarPath string) (*Bundle, error)
 	Delete(id string) error
 	Exists(id string) bool
 	Get(id string) (*Bundle, error)
@@ -70,8 +71,8 @@ func (m *bundleManager) openContainersRoot(createIfMissing bool) (*os.Root, erro
 	return os.OpenRoot(cDir)
 }
 
-// Create : bundle 디렉터리 생성 및 RootFS 압축 해제 및 적용
-func (m *bundleManager) Create(id string, rootfsTarPath string) (*Bundle, error) {
+// Create : bundle 디렉터리 생성 및 RootFS 압축 해제 및 적용 (ctx가 취소되면 해제를 멈추고 만든 디렉터리를 지운다)
+func (m *bundleManager) Create(ctx context.Context, id string, rootfsTarPath string) (*Bundle, error) {
 	b, err := m.bundleFor(id)
 	if err != nil {
 		return nil, err
@@ -92,7 +93,7 @@ func (m *bundleManager) Create(id string, rootfsTarPath string) (*Bundle, error)
 	}
 
 	if rootfsTarPath != "" {
-		if err := util.ExtractTarGz(rootfsTarPath, b.RootFS); err != nil {
+		if err := util.ExtractArchive(ctx, rootfsTarPath, b.RootFS); err != nil {
 			_ = root.RemoveAll(id) // 실패 시 root 핸들을 통해 안전하게 롤백
 			return nil, fmt.Errorf("unpack rootfs archive: %w", err)
 		}

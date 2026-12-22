@@ -181,7 +181,7 @@ func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, stdin *os.
 	})
 
 	// 2. 번들 디렉터리 생성 및 rootfs.tar.gz 압축 해제
-	b, err := r.bundleMgr.Create(id, opts.RootfsTarPath)
+	b, err := r.bundleMgr.Create(ctx, id, opts.RootfsTarPath)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create bundle: %w", err)
 	}

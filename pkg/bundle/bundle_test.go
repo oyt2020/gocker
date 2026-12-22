@@ -1,7 +1,9 @@
 package bundle
 
 import (
+	"context"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -21,7 +23,7 @@ func TestBundleManager(t *testing.T) {
 		t.Fatalf("bundle should not exist before creation")
 	}
 
-	b, err := bm.Create(id, "")
+	b, err := bm.Create(context.Background(), id, "")
 	if err != nil {
 		t.Fatalf("failed to create bundle: %v", err)
 	}
@@ -70,7 +72,7 @@ func TestBundleManager_RejectsInvalidAndTraversalIDs(t *testing.T) {
 	bm := NewBundleManager(layout)
 
 	validID := "a1b2c3d4e5f6"
-	if _, err := bm.Create(validID, ""); err != nil {
+	if _, err := bm.Create(context.Background(), validID, ""); err != nil {
 		t.Fatalf("failed to create valid bundle: %v", err)
 	}
 
@@ -89,7 +91,7 @@ func TestBundleManager_RejectsInvalidAndTraversalIDs(t *testing.T) {
 		if bm.Exists(badID) {
 			t.Errorf("Exists(%q) should return false", badID)
 		}
-		if _, err := bm.Create(badID, ""); err == nil {
+		if _, err := bm.Create(context.Background(), badID, ""); err == nil {
 			t.Errorf("Create(%q) should fail, got nil", badID)
 		}
 		if _, err := bm.Get(badID); err == nil {
@@ -103,5 +105,22 @@ func TestBundleManager_RejectsInvalidAndTraversalIDs(t *testing.T) {
 	// Ensure the valid bundle and containers directory are untouched
 	if !bm.Exists(validID) {
 		t.Fatalf("valid bundle %q was unexpectedly removed", validID)
+	}
+}
+
+// RootFS를 푸는 데 실패하면 만들다 만 bundle 디렉터리가 남지 않아야 한다
+func TestBundleManager_CreateRemovesBundleOnExtractFailure(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "broken.tar.gz")
+	if err := os.WriteFile(broken, []byte("this is not a tar archive, just some text that is long enough to read"), 0644); err != nil {
+		t.Fatalf("write archive: %v", err)
+	}
+	bm := NewBundleManager(NewLayout(t.TempDir()))
+
+	id := "c8a19d3f10be"
+	if _, err := bm.Create(context.Background(), id, broken); err == nil {
+		t.Fatal("expected an error for a broken archive")
+	}
+	if bm.Exists(id) {
+		t.Error("bundle directory should be removed after a failed extraction")
 	}
 }
