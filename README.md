@@ -313,11 +313,13 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 
 ### 실행 중 Ctrl+C
 
-포그라운드 `run` 중에 gocker가 SIGINT나 SIGTERM을 받으면 컨테이너를 중지한다.
+포그라운드 `run` 중에 gocker가 SIGINT나 SIGTERM을 받거나 터미널 창이 닫히면(SIGHUP) 컨테이너를 중지한다.
 
 1. 컨테이너에 종료 신호(기본 SIGTERM)를 보낸다.
 2. 2초 안에 끝나지 않으면 SIGKILL을 보낸다.
-3. 컨테이너의 종료 코드로 끝난다.
+3. 컨테이너의 종료 코드로 끝난다. `--rm`이면 그 전에 컨테이너를 삭제한다.
+
+터미널 창을 닫아도 계속 실행하려면 `-d`를 쓴다. `nohup`으로 실행한 `run`도 창이 닫힐 때 멈추지 않는다.
 
 `-t`에서 키보드로 누른 Ctrl+C는 컨테이너 안의 프로세스에 SIGINT로 전달된다.
 
@@ -677,7 +679,6 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 | 중지된 컨테이너 | 다시 시작할 수 없다 |
 | 포그라운드 `run` 중 SIGINT | 컨테이너에는 종료 신호(기본 SIGTERM)로 전달된다 |
 | Ctrl+C 뒤 유예 시간(2초) 중에 한 번 더 Ctrl+C | gocker가 즉시 끝나고 컨테이너가 남을 수 있다 |
-| 포그라운드 `run` 중에 터미널 창이 닫힘 | gocker만 끝난다. `--rm`이 동작하지 않고, `-t` 없이 실행한 컨테이너는 계속 실행된다. `gocker rm -f`로 지운다 |
 | 네트워크 | 컨테이너는 외부와 통신할 수 없고, 호스트에서 컨테이너에 접속할 수도 없다 |
 | 이미지의 `User` | 따르지 않고 root로 실행한다. 경고를 출력한다. elasticsearch처럼 root 실행을 스스로 거부하는 이미지는 쓸 수 없다 |
 | 디스크 | 컨테이너마다 이미지의 파일을 복사한다. 큰 이미지는 생성에 시간이 걸린다 |

@@ -42,7 +42,7 @@ flowchart TD
 
 | 패키지 | 책임 | 하지 않는 것 |
 |---|---|---|
-| `main` | SIGINT/SIGTERM을 ctx 취소로 바꾸고, 런타임과 CLI를 조립한다 | 명령 처리 |
+| `main` | SIGINT, SIGTERM, SIGHUP을 ctx 취소로 바꾸고, 런타임과 CLI를 조립한다 | 명령 처리 |
 | `pkg/cli` | 플래그 파싱, 표준 입출력을 어디에 연결할지 결정, 터미널 raw 모드 전환과 복구, 컨테이너 종료 코드를 프로세스 종료 코드로 반환 | 컨테이너 상태 판단 |
 | `pkg/runtime` | 생성, 시작, 실행, 중지, 삭제, 조회의 순서와 실패 처리. CLI가 보는 유일한 인터페이스(`ContainerRuntime`) | 터미널 제어, 플래그 해석 |
 | `pkg/store` | 메타데이터 레코드 저장(원자적 쓰기), 상태 머신 규칙, 컨테이너 잠금과 이름 잠금 | runc 조회 |
@@ -50,7 +50,7 @@ flowchart TD
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
 | `pkg/reaper` | child subreaper 지정, 입양한 프로세스에 신호 보내기, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
-| `pkg/shim` | gocker를 shim 프로세스로 다시 실행하고 결과를 받는다. shim이 살아 있는지 파일 잠금으로 확인한다 | shim이 컨테이너에 대해 하는 일 (`pkg/runtime`의 `Shim`) |
+| `pkg/shim` | gocker를 shim 프로세스로 다시 실행하고 결과를 받는다. shim 프로세스의 신호 처리를 정한다. shim이 살아 있는지 파일 잠금으로 확인한다 | shim이 컨테이너에 대해 하는 일 (`pkg/runtime`의 `Shim`) |
 | `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지나 로컬 아카이브를 rootfs로 푼다 | HTTP 통신, tar 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
 | `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
