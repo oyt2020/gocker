@@ -49,7 +49,7 @@ flowchart TD
 | `pkg/bundle` | 번들 디렉터리 생성과 삭제, 모든 파일 경로 계산(`Layout`), rootfs 소스(`RootFSSource`) 호출 | config.json 내용, rootfs의 출처 |
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
-| `pkg/reaper` | child subreaper 지정, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
+| `pkg/reaper` | child subreaper 지정, 입양한 프로세스에 신호 보내기, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
 | `pkg/shim` | gocker를 shim 프로세스로 다시 실행하고 결과를 받는다. shim이 살아 있는지 파일 잠금으로 확인한다 | shim이 컨테이너에 대해 하는 일 (`pkg/runtime`의 `Shim`) |
 | `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지나 로컬 아카이브를 rootfs로 푼다 | HTTP 통신, tar 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |

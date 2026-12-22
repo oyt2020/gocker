@@ -8,6 +8,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/moby/sys/signal"
+
 	"github.com/oyt2020/gocker/pkg/store"
 )
 
@@ -252,7 +254,7 @@ func (r *runcRuntime) waitForExit(ctx context.Context, id string, pid int, grace
 	select {
 	case res = <-exited:
 	case <-ctx.Done():
-		res = r.terminate(id, exited, grace)
+		res = r.terminate(id, pid, exited, grace)
 	}
 	if res.err != nil {
 		return -1, fmt.Errorf("wait container process: %w", res.err)
@@ -267,18 +269,17 @@ func (r *runcRuntime) waitForExit(ctx context.Context, id string, pid int, grace
 // terminate : 취소된 실행의 컨테이너를 끝내고 wait 결과를 반환한다.
 // stop과 같은 절차다: 종료 신호(기본 SIGTERM)를 보내 스스로 정리할 기회를 주고, grace 안에 끝나지 않으면 SIGKILL을 보낸다.
 //
-// stop과 달리 runc 상태를 폴링하지 않는다. 이 프로세스가 컨테이너의 부모이므로 exited(wait 결과)가 종료 순간을 정확히 알려준다.
-// 호출자의 ctx는 이미 취소되어 runc 명령에 쓸 수 없으므로 별도의 컨텍스트를 쓴다.
-func (r *runcRuntime) terminate(id string, exited <-chan exitResult, grace time.Duration) exitResult {
-	ctx := context.Background()
-
+// stop과 달리 runc를 쓰지 않는다. 이 프로세스가 컨테이너의 부모이므로 exited(wait 결과)가 종료 순간을 정확히 알려주고, 신호도 직접
+// 보낼 수 있다. 직접 보내는 것은 꼭 필요하다: systemd는 세션이나 시스템을 정리할 때 이 프로세스가 속한 cgroup 전체에 SIGTERM을
+// 보내므로, 그때 새로 실행한 `runc kill`은 신호를 전하기 전에 죽을 수 있다. 그러면 컨테이너가 정리할 기회 없이 SIGKILL로 끝난다.
+func (r *runcRuntime) terminate(id string, pid int, exited <-chan exitResult, grace time.Duration) exitResult {
 	// 신호 전송이 실패해도 멈추지 않는다: 종료 신호를 못 보냈으면 바로 SIGKILL로 넘어가고,
 	// 끝내 종료를 확인하지 못했을 때 그 원인으로 함께 보고한다.
 	stopSignal := store.DefaultStopSignal
 	if meta, err := r.store.Get(id); err == nil {
 		stopSignal = meta.TerminationSignal()
 	}
-	termErr := r.signal(ctx, id, stopSignal)
+	termErr := r.signalInit(pid, stopSignal)
 	if termErr == nil {
 		select {
 		case res := <-exited:
@@ -287,7 +288,7 @@ func (r *runcRuntime) terminate(id string, exited <-chan exitResult, grace time.
 		}
 	}
 
-	killErr := r.signal(ctx, id, "SIGKILL")
+	killErr := r.signalInit(pid, "SIGKILL")
 	select {
 	case res := <-exited:
 		return res
@@ -297,6 +298,15 @@ func (r *runcRuntime) terminate(id string, exited <-chan exitResult, grace time.
 			termErr, killErr,
 		)}
 	}
+}
+
+// signalInit : 이 프로세스가 맡은 컨테이너의 init 프로세스에 직접 신호를 보낸다. name은 레코드의 stopSignal처럼 이름이나 번호다.
+func (r *runcRuntime) signalInit(pid int, name string) error {
+	sig, err := signal.ParseSignal(name)
+	if err != nil {
+		return fmt.Errorf("stop signal %q: %w", name, err)
+	}
+	return r.reaper.Signal(pid, sig)
 }
 
 // recordExit : 수거한 종료 코드와 종료 시각을 레코드에 남기고 STOPPED로 전환한다.

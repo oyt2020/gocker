@@ -10,8 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/oyt2020/gocker/pkg/bundle"
 	"github.com/oyt2020/gocker/pkg/oci"
@@ -76,7 +79,8 @@ type fakeRunc struct {
 
 	createStdin io.Reader // 마지막 Create에 전달된 표준 입력
 
-	events    []string            // Kill / Delete 호출 순서 ("kill:SIGTERM", "delete")
+	lastID    string              // 마지막으로 만든 컨테이너
+	events    []string            // 컨테이너가 겪은 일의 순서: "kill:SIGTERM"(runc kill), "signal:SIGTERM"(부모가 직접 보낸 신호), "delete"
 	onStopped func(signal string) // 신호로 컨테이너가 종료될 때 호출 (잠금 밖에서)
 }
 
@@ -108,6 +112,8 @@ type fakeReaper struct {
 	waited   []int // Wait가 호출된 pid
 	exitCode int
 	waitErr  error
+
+	runc *fakeRunc // Signal로 보낸 신호를 받을 컨테이너
 
 	// running이 nil이 아니면 Wait는 release로 닫힐 때까지 반환하지 않는다 (실행 중인 컨테이너를 흉내)
 	running     chan struct{}
@@ -163,6 +169,17 @@ func (f *fakeReaper) Wait(ctx context.Context, pid int) (int, error) {
 	return f.exitCode, nil
 }
 
+func (f *fakeReaper) Signal(pid int, sig syscall.Signal) error {
+	if pid != fakeInitPid {
+		return fmt.Errorf("signal sent to pid %d, want the container init %d", pid, fakeInitPid)
+	}
+	f.runc.mu.Lock()
+	id := f.runc.lastID
+	f.runc.mu.Unlock()
+	f.runc.deliver(id, "signal", unix.SignalName(sig))
+	return nil
+}
+
 func (f *fakeReaper) adoptCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -209,6 +226,7 @@ func (f *fakeRunc) Create(ctx context.Context, id, bundleDir, pidFile string, io
 		f.console.mu.Unlock()
 	}
 	f.status[id] = runc.StatusCreated
+	f.lastID = id
 	return nil
 }
 
@@ -246,8 +264,16 @@ func (f *fakeRunc) Kill(ctx context.Context, id, signal string) error {
 		f.mu.Unlock()
 		return fmt.Errorf("container %q: %w", id, runc.ErrNotFound)
 	}
+	f.mu.Unlock()
+	f.deliver(id, "kill", signal)
+	return nil
+}
+
+// deliver : 컨테이너 프로세스에 신호가 도착한 상황. via는 보낸 방법이다 (events 참고).
+func (f *fakeRunc) deliver(id, via, signal string) {
+	f.mu.Lock()
 	f.signals = append(f.signals, signal)
-	f.events = append(f.events, "kill:"+signal)
+	f.events = append(f.events, via+":"+signal)
 	stopped := !f.ignoreSignals[signal]
 	if stopped {
 		f.status[id] = runc.StatusStopped
@@ -258,7 +284,6 @@ func (f *fakeRunc) Kill(ctx context.Context, id, signal string) error {
 	if stopped && onStopped != nil {
 		onStopped(signal)
 	}
-	return nil
 }
 
 func (f *fakeRunc) Delete(ctx context.Context, id string, force bool) error {
@@ -340,7 +365,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	bm := bundle.NewBundleManager(layout)
 	st := store.NewFileStore(layout.StateDir())
 	fr := newFakeRunc()
-	rp, shimRp := &fakeReaper{}, &fakeReaper{}
+	rp, shimRp := &fakeReaper{runc: fr}, &fakeReaper{runc: fr}
 	shims := &fakeLauncher{
 		rt:  NewContainerRuntime(bm, nil, fr, st, shimRp, nil).(*runcRuntime),
 		ctx: context.Background(),
@@ -620,7 +645,7 @@ func assertEvents(t *testing.T, e *testEnv, want ...string) {
 	}
 }
 
-// 포그라운드 run 중 취소(SIGINT / SIGTERM 수신): 컨테이너에 SIGTERM을 보내 정리할 기회를 주고,
+// 포그라운드 run 중 취소(SIGINT / SIGTERM 수신): 컨테이너에 SIGTERM을 (runc를 거치지 않고) 직접 보내 정리할 기회를 주고,
 // 끝날 때까지 기다려 실제 종료 코드를 반환/기록한다. 취소 자체는 에러가 아니다.
 func TestRun_CancelStopsContainerGracefully(t *testing.T) {
 	e, ctx := cancelEnv(t, 30*time.Millisecond, map[string]int{"SIGTERM": 7})
@@ -632,7 +657,7 @@ func TestRun_CancelStopsContainerGracefully(t *testing.T) {
 	if res.ExitCode != 7 {
 		t.Fatalf("exit code = %d, want the container's exit code 7", res.ExitCode)
 	}
-	assertEvents(t, e, "kill:SIGTERM")
+	assertEvents(t, e, "signal:SIGTERM")
 
 	stored, err := e.store.Get(res.ID)
 	if err != nil {
@@ -655,7 +680,7 @@ func TestRun_CancelEscalatesToSigkill(t *testing.T) {
 	if res.ExitCode != 137 {
 		t.Fatalf("exit code = %d, want 137", res.ExitCode)
 	}
-	assertEvents(t, e, "kill:SIGTERM", "kill:SIGKILL")
+	assertEvents(t, e, "signal:SIGTERM", "signal:SIGKILL")
 	e.assertStored(t, res.ID, StateStopped)
 }
 
@@ -670,7 +695,7 @@ func TestRun_CancelWithRemoveStopsBeforeDelete(t *testing.T) {
 	if res.ExitCode != 7 {
 		t.Fatalf("exit code = %d, want 7", res.ExitCode)
 	}
-	assertEvents(t, e, "kill:SIGTERM", "delete")
+	assertEvents(t, e, "signal:SIGTERM", "delete")
 	e.assertNoTrace(t, res.ID)
 }
 
@@ -685,7 +710,7 @@ func TestRun_TerminalCancelStopsContainer(t *testing.T) {
 	if res.ExitCode != 7 {
 		t.Fatalf("exit code = %d, want 7", res.ExitCode)
 	}
-	assertEvents(t, e, "kill:SIGTERM")
+	assertEvents(t, e, "signal:SIGTERM")
 	e.assertStored(t, res.ID, StateStopped)
 }
 
@@ -705,7 +730,7 @@ func TestRun_CancelStillRunningAfterSigkillIsError(t *testing.T) {
 	if res.ExitCode != -1 {
 		t.Fatalf("exit code = %d, want -1", res.ExitCode)
 	}
-	assertEvents(t, e, "kill:SIGTERM", "kill:SIGKILL")
+	assertEvents(t, e, "signal:SIGTERM", "signal:SIGKILL")
 	e.assertStored(t, res.ID, StateRunning)
 }
 
@@ -1433,7 +1458,7 @@ func TestRun_CancelUsesImageStopSignal(t *testing.T) {
 	if res.ExitCode != 3 {
 		t.Fatalf("exit code = %d, want 3", res.ExitCode)
 	}
-	assertEvents(t, e, "kill:SIGINT")
+	assertEvents(t, e, "signal:SIGINT")
 }
 
 // 프로세스 설정은 config.json에 그대로 전달되고, 비밀번호가 있을 수 있으므로 다른 사용자가 읽을 수 없어야 한다
@@ -1591,7 +1616,7 @@ func TestShim_TerminationStopsContainer(t *testing.T) {
 	if err := e.waitShim(t); err != nil {
 		t.Fatalf("shim: %v", err)
 	}
-	assertEvents(t, e, "kill:SIGTERM", "kill:SIGKILL")
+	assertEvents(t, e, "signal:SIGTERM", "signal:SIGKILL")
 	e.assertExitCode(t, id, 137)
 }
 
