@@ -1968,6 +1968,25 @@ func TestStop_StuckShimIsReported(t *testing.T) {
 	e.assertStored(t, id, StateStopped)
 }
 
+// 시작하지 않고 끝난 컨테이너에는 종료 코드가 없다. 끝난 것은 사용자의 명령이 아니라 시작을 기다리던 runc다.
+func TestShim_NeverStartedContainerHasNoExitCode(t *testing.T) {
+	e := liveShimEnv(t, map[string]int{"SIGTERM": 2})
+	meta, err := e.rt.Create(context.Background(), CreateOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := e.rt.Stop(context.Background(), meta.ID, time.Second); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	stored, err := e.store.Get(meta.ID)
+	if err != nil {
+		t.Fatalf("get record: %v", err)
+	}
+	if stored.State != StateStopped || stored.ExitCode != nil || !stored.FinishedAt.IsZero() {
+		t.Fatalf("record = %+v, want STOPPED without an exit code", stored)
+	}
+}
+
 // logs -f: 새 출력을 이어서 보여 주다가, 컨테이너가 끝나면 마지막 출력까지 보여 주고 반환한다
 func TestLogs_FollowUntilContainerEnds(t *testing.T) {
 	e := liveShimEnv(t, nil)

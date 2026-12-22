@@ -258,8 +258,11 @@ func (r *runcRuntime) recordExit(id string, exit containerExit) (err error) {
 	if err := meta.TransitionTo(StateStopped); err != nil {
 		return err
 	}
-	meta.ExitCode = &exit.code
-	meta.FinishedAt = exit.at
+	// 시작하지 않은 컨테이너라면 끝난 것은 사용자의 명령이 아니라 시작을 기다리던 runc다. 그 종료 코드는 뜻이 없으므로 남기지 않는다.
+	if !meta.StartedAt.IsZero() {
+		meta.ExitCode = &exit.code
+		meta.FinishedAt = exit.at
+	}
 	return r.store.Put(meta)
 }
 

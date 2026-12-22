@@ -52,7 +52,7 @@ type ContainerMetadata struct {
 	Pid        int            `json:"pid"`
 	StartedAt  time.Time      `json:"startedAt,omitzero"`
 	// FinishedAt / ExitCode 컨테이너의 종료를 직접 수거한 프로세스(포그라운드 run 또는 shim)가 함께 남긴다.
-	// 그 프로세스가 먼저 죽었으면 STOPPED여도 비어 있다.
+	// 그 프로세스가 먼저 죽었거나 시작하지 않고 끝난 컨테이너면 STOPPED여도 비어 있다.
 	FinishedAt time.Time `json:"finishedAt,omitzero"`
 	ExitCode   *int      `json:"exitCode,omitempty"`
 	StopSignal string    `json:"stopSignal,omitempty"` // 이미지가 지정한 종료 신호. 비어 있으면 DefaultStopSignal
