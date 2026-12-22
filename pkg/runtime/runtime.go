@@ -271,8 +271,13 @@ func (p containerProcess) closeOutput() error {
 // 실패해도 runc 컨테이너가 남아 있을 수 있다 (master를 받지 못한 경우 등). 치우는 것은 create의 롤백이 맡는다.
 func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) (proc containerProcess, err error) {
 	defer func() {
-		if err != nil {
-			_ = proc.closeOutput()
+		if err == nil {
+			return
+		}
+		// 만들지 못한 컨테이너에는 기다릴 출력이 없으므로 closeOutput을 쓰지 않고 바로 닫는다.
+		// 도중에 중단된 runc의 자식이 파이프를 잠시 쥐고 있을 수 있어, 출력의 끝을 기다리면 취소가 그만큼 늦어진다.
+		for _, output := range proc.outputs {
+			_ = output.src.Close()
 		}
 	}()
 	layout := r.bundleMgr.Layout()

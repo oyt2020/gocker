@@ -253,9 +253,6 @@ func (f *fakeRunc) Create(ctx context.Context, id, bundleDir, pidFile string, io
 	if f.onCreate != nil {
 		f.onCreate()
 	}
-	if f.createErr != nil {
-		return f.createErr
-	}
 	f.createStdin, f.stdio = nil, nil
 	if ioOpts != nil {
 		f.createStdin = ioOpts.Stdin
@@ -264,6 +261,9 @@ func (f *fakeRunc) Create(ctx context.Context, id, bundleDir, pidFile string, io
 				f.stdio = append(f.stdio, dupFile(file))
 			}
 		}
+	}
+	if f.createErr != nil {
+		return f.createErr // 도중에 중단된 runc처럼, 자식이 출력을 쥔 채 남아 있다
 	}
 	// 실제 runc create처럼 컨테이너 init PID를 pid 파일에 기록한다
 	if pidFile != "" {
@@ -1851,8 +1851,12 @@ func TestShim_CreateFailureIsReported(t *testing.T) {
 	e.runc.createErr = boom
 	const id = "abcdef012345"
 
+	begin := time.Now()
 	if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id}); !errors.Is(err, boom) {
 		t.Fatalf("create error = %v, want the shim's failure", err)
+	}
+	if elapsed := time.Since(begin); elapsed >= outputDrainTimeout {
+		t.Fatalf("create failed after %s: there is no output to wait for", elapsed)
 	}
 	if err := e.waitShim(t); !errors.Is(err, boom) {
 		t.Fatalf("shim error = %v, want the failure", err)
