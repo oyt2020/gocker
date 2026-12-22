@@ -53,7 +53,9 @@ func TestImage_UnpackAppliesLayersInOrder(t *testing.T) {
 	}
 }
 
-func TestImage_UnpackDetectsDamagedStore(t *testing.T) {
+// 받은 뒤에 손상된 레이어는 버려지고, 다시 받으면 복구되어야 한다.
+// 손상된 파일이 남아 있으면 Pull이 "이미 있음"으로 보고 넘어가 영영 복구되지 않는다.
+func TestImage_UnpackDiscardsDamagedLayer(t *testing.T) {
 	e := newPullEnv(t)
 	layer := tarLayer(t, "a", "original")
 	e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), layer)
@@ -64,8 +66,35 @@ func TestImage_UnpackDetectsDamagedStore(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Replace(layer, []byte("original"), []byte("tampered"), 1), 0644); err != nil {
 		t.Fatalf("tamper: %v", err)
 	}
-	if err := img.Unpack(context.Background(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "diff ID") {
+	for range 2 { // 두 번째에는 레이어가 이미 버려져 없는 상태다
+		if err := img.Unpack(context.Background(), t.TempDir()); !errors.Is(err, ErrLayerMissing) || !strings.Contains(err.Error(), "gocker pull") {
+			t.Fatalf("got %v, want ErrLayerMissing telling how to repair it", err)
+		}
+	}
+
+	repaired := e.pull(t, "app", "linux/amd64").Image
+	dir := t.TempDir()
+	if err := repaired.Unpack(context.Background(), dir); err != nil {
+		t.Fatalf("unpack after pulling again: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "a")); string(got) != "original" {
+		t.Errorf("content after repair: %q", got)
+	}
+}
+
+// 저장된 레이어는 온전한데 이미지 설정의 diff ID가 틀린 경우. 다시 받아도 소용없으므로 레이어를 버리지 않는다.
+func TestImage_UnpackRejectsInconsistentImage(t *testing.T) {
+	e := newPullEnv(t)
+	e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), tarLayer(t, "a", "1"))
+	img := e.pull(t, "app", "linux/amd64").Image
+	img.Config.RootFS.DiffIDs = []digest.Digest{digest.FromString("something else")}
+
+	err := img.Unpack(context.Background(), t.TempDir())
+	if err == nil || errors.Is(err, ErrLayerMissing) || !strings.Contains(err.Error(), "diff ID") {
 		t.Fatalf("got %v, want a diff ID mismatch", err)
+	}
+	if has, _ := e.store.HasBlob(img.Layers[0]); !has {
+		t.Error("an intact layer must not be discarded")
 	}
 }
 
@@ -77,8 +106,8 @@ func TestImage_UnpackAfterRemoval(t *testing.T) {
 	if _, err := e.m.Remove(img.Name); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if err := img.Unpack(context.Background(), t.TempDir()); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("got %v, want ErrNotFound", err)
+	if err := img.Unpack(context.Background(), t.TempDir()); !errors.Is(err, ErrLayerMissing) {
+		t.Fatalf("got %v, want ErrLayerMissing", err)
 	}
 }
 

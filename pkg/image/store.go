@@ -132,6 +132,27 @@ func (s *Store) OpenBlob(desc ocispec.Descriptor) (*os.File, error) {
 	return f, nil
 }
 
+// DiscardDamaged : 저장된 blob이 digest와 다르면 지우고 true를 반환한다. 그래야 다음 Pull이 "이미 있음"으로 넘기지 않고 다시 받는다.
+// 이미 쓸 수 없는 파일이므로 다른 프로세스가 읽는 중이어도 지워도 된다.
+func (s *Store) DiscardDamaged(desc ocispec.Descriptor) (discarded bool, err error) {
+	f, err := s.OpenBlob(desc)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	verifier := desc.Digest.Verifier()
+	if _, err := io.Copy(verifier, f); err != nil {
+		return false, fmt.Errorf("read blob %s: %w", desc.Digest, err)
+	}
+	if verifier.Verified() {
+		return false, nil
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		return false, fmt.Errorf("remove damaged blob: %w", err)
+	}
+	return true, nil
+}
+
 // ReadBlob : 매니페스트나 이미지 설정처럼 작은 blob을 읽고 digest를 검증한다
 func (s *Store) ReadBlob(desc ocispec.Descriptor) ([]byte, error) {
 	f, err := s.OpenBlob(desc)
