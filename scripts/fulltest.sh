@@ -24,7 +24,7 @@ cpid()  { $G ps -a | awk -v id="$1" '$1==id{print $4}'; }
 nameof(){ $G ps -a | awk -v id="$1" '$1==id{print $2}'; }
 idof()  { $G ps -a | awk -v n="$1" '$2==n{print $1}'; }                # 이름 → ID
 count() { $G ps -a -q | wc -l; }
-clog()  { cat "$ROOT/containers/$1/container.log"; }
+clog()  { $G logs "$1"; }
 tlog()  { clog "$1" | tr -d '\r'; }                                      # 터미널 출력은 줄 끝이 CRLF다
 shimof(){ pgrep -f "^gocker shim $1\$"; }                              # 컨테이너를 맡은 shim의 PID
 nshim() { pgrep -xc gocker-shim; }                                       # shim 수
@@ -60,6 +60,21 @@ ttylog(){ # 종료 코드가 보이자마자 로그를 읽어도 마지막 출�
   local id; id=$($G run -d -t alpine seq 1 20000) || return 1
   until [ "$(ec "$id")" != none ]; do :; done
   eq "$(tlog "$id" | tail -n 1)" 20000
+}
+waitgone(){ for _ in $(seq 100); do [ -e "$ROOT/state/$1.json" ] || { gone "$1"; return; }; sleep 0.05; done; echo "not removed after 5s"; return 1; }  # 스스로 지워질 때까지
+autorm(){ local id; id=$($G run -d --rm alpine true) && waitgone "$id"; }
+autostop(){ local id; id=$($G run -d --rm alpine sleep 300) && $G stop -t 1 "$id" >/dev/null && gone "$id"; }
+autokill(){ local id; id=$($G run -d --rm alpine sleep 300) && $G rm -f "$id" >/dev/null && gone "$id"; }
+autoscope(){ # systemd가 shim의 cgroup을 정리해도 컨테이너가 스스로 정리하고, 삭제까지 끝난다
+  local u=gk-autorm-$BASHPID id
+  id=$(systemd-run --quiet --scope --unit="$u" -p SendSIGHUP=yes $G run -d --rm alpine sh -c 'trap "sleep 0.2; exit 0" TERM; echo READY; while :; do sleep 0.05; done') || return 1
+  until clog "$id" | grep -q READY; do sleep 0.02; done
+  systemctl stop "$u.scope"; waitgone "$id"
+}
+pipelog(){ # 종료 코드가 보이자마자 읽어도 표준 출력과 표준 에러가 모두 끝까지 들어 있어야 한다
+  local id; id=$($G run -d alpine sh -c 'seq 1 20000; seq 1 100 >&2') || return 1
+  until [ "$(ec "$id")" != none ]; do :; done
+  eq "$(clog "$id" 2>/dev/null | tail -n 1)" 20000 && eq "$(clog "$id" 2>&1 >/dev/null | tail -n 1)" 100
 }
 rmtty() { local id; id=$($G run -d -t alpine sh) && $G rm -f "$id" >/dev/null && gone "$id"; }
 fulldisk(){ # 로그를 쓸 디스크가 가득 찬 상황. 호출하는 쪽이 만든 마운트 네임스페이스 안에서만 작은 디스크로 바꾼다
@@ -242,8 +257,8 @@ t R10 $S "-d --name"                                  0 '^[0-9a-f]{12}$' '$G run
 R10=$(last)
 t R11 $S "-d --name: 이름으로 조회됨"                 0 '' 'eq "$(idof r-bg)" "$R10" && eq "$(obs $R10)" RUNNING'
 SNAP=$(snap)
-t R12 $S "-d --rm 은 거부"                            nz '함께 사용할 수 없습니다' '$G run -d --rm alpine sleep 300'
-t R13 $S "거부된 run은 컨테이너를 만들지 않음"        0 '' 'eq "$(snap)" "$SNAP"'
+t R12 $S "-d --rm: 실행 중에는 보이고, 끝나면 지워짐" 0 '' 'id=$($G run -d --rm alpine sleep 1) && eq "$(obs $id)" RUNNING && waitgone $id'
+t R13 $S "-d --rm: 지워진 뒤 흔적 없음"               0 '' 'eq "$(snap)" "$SNAP"'
 t R14 $S "같은 --name 으로 run 하면 거부"             nz 'already in use' '$G run -d --name r-bg alpine sleep 300'
 t R15 $S "이름 중복으로 거부된 run은 흔적 없음"       0 '' 'eq "$(snap)" "$SNAP"'
 t R16 $S "-t: 가상 터미널로 실행"                     0 'tty-ok' 'script -qec "$G run -t --rm alpine echo tty-ok" /dev/null'
@@ -330,7 +345,7 @@ TH=$($G run -d alpine sleep 300)
 t T12 $S "stop <ID 접두어 6자>"                       0 '' '$G stop -t 1 ${TH:0:6} && eq "$(st $TH)" STOPPED'
 t T13 $S "이미 STOPPED 인 컨테이너 stop 은 성공 (멱등)" 0 '' '$G stop -t 1 $TH'
 TI=$($G create alpine sleep 300)
-t T14 $S "CREATED (시작 전) 컨테이너 stop"            0 '' '$G stop -t 1 $TI && eq "$(st $TI)" STOPPED'
+t T14 $S "CREATED (시작 전) 컨테이너 stop: 종료 코드는 남지 않음" 0 '' '$G stop -t 1 $TI && eq "$(st $TI)" STOPPED && eq "$(ec $TI)" none'
 TJ=$($G run -d alpine true); sleep 1
 t T15 $S "스스로 종료한 컨테이너는 STOPPED로 기록되어 있고 stop은 성공" 0 '' 'eq "$(st $TJ)" STOPPED && eq "$(ec $TJ)" 0 && $G stop -t 5 $TJ && eq "$(st $TJ)" STOPPED && eq "$(ec $TJ)" 0'
 durchk T16 $S "스스로 종료한 컨테이너는 대기 없이 반환" 0 1500
@@ -429,6 +444,7 @@ t H12 $S "터미널이 닫혀도 백그라운드 컨테이너는 계속 실행" 
 t H13 $S "shim에 SIGTERM → 컨테이너가 정리하고 종료 코드 기록" 0 'TRAP-TERM' 'id=$($G run -d alpine sh -c "$TRAPCMD") && sleep 0.5 && kill -TERM $(shimof $id) && waitec $id && clog $id && eq "$(ec $id)" 43 && sleep 0.2 && ! shimof $id'
 t H21 $S "systemd가 shim의 cgroup을 정리해도 컨테이너가 스스로 정리하고 끝남 (20번)" 0 '' 'par 20 scope43'
 t H14 $S "shim이 강제로 죽어도 컨테이너는 실행되고 stop, rm 가능" 0 '' 'id=$($G run -d alpine sleep 300) && kill -KILL $(shimof $id) && sleep 0.3 && eq "$(obs $id)" RUNNING && $G stop -t 1 $id && eq "$(st $id)" STOPPED && eq "$(ec $id)" none && $G rm $id && gone $id'
+t H22 $S "메모리가 부족해도 커널이 shim을 고르지 않고, 컨테이너에는 이어지지 않음" 0 '' 'id=$($G run -d alpine sleep 300) && eq "$(cat /proc/$(shimof $id)/oom_score_adj)" -999 && eq "$(cat /proc/$(cpid $id)/oom_score_adj)" 0'
 t H15 $S "만들지 못한 컨테이너는 shim을 남기지 않음"     0 '' 's=$(snap); ! $G run -d alpine /no/such/binary && ! $G create alpine /no/such/binary && eq "$(snap)" "$s"'
 t H16 $S "셸이 잡고 있던 잠금 파일이 shim에 넘어가지 않음" 0 '' 'f=$OUT/h16.lock; exec 9>$f; flock 9; id=$($G run -d alpine sleep 300); exec 9>&-; flock -n $f true && $G rm -f $id'
 t H17 $S "shim 명령을 직접 실행하면 거부"               nz 'cannot be run directly' '$G shim $HA'
@@ -459,6 +475,46 @@ t V13 $S "shim이 강제로 죽어도 SIGHUP을 처리하지 않는 프로그램
 t V14 $S "로그를 쓸 디스크가 가득 차도 컨테이너는 멈추지 않음" 0 '' 'unshare -m bash -c ". $H; fulldisk"'
 clean
 t V15 $S "남은 shim 없음"                                0 '' 'eq "$(nshim)" 0'
+
+############################################################ 자동 삭제 (run -d --rm. 컨테이너가 끝나면 shim이 지운다)
+S=자동삭제
+t A01 $S "곧바로 끝나는 컨테이너도 지워짐 (20번, 4개씩 동시에)" 0 '' 'par 20 autorm'
+t A02 $S "stop이 반환하면 이미 지워져 있음 (12번, 4개씩 동시에)" 0 '' 'par 12 autostop'
+t A03 $S "rm -f 도 됨 (20번, 4개씩 동시에)"              0 '' 'par 20 autokill'
+t A04 $S "지워진 뒤 같은 이름을 다시 쓸 수 있음"          0 '' 'id=$($G run -d --rm --name a-name alpine true) && waitgone $id && $G create --name a-name alpine'
+t A05 $S "-d -t --rm"                                     0 '' 'id=$($G run -d -t --rm alpine sh -c "echo x; sleep 0.3") && waitgone $id'
+SNAP=$(snap)
+t A06 $S "시작하지 못하면 흔적 없음"                     0 '' '! $G run -d --rm alpine /no/such/binary && eq "$(snap)" "$SNAP"'
+t A07 $S "shim이 강제로 죽으면 지워지지 않고, rm으로 지울 수 있음" 0 '' 'id=$($G run -d --rm alpine sleep 1) && kill -KILL $(shimof $id) && sleep 1.5 && eq "$(obs $id)" STOPPED && $G rm $id && gone $id'
+t A08 $S "systemd가 shim의 cgroup을 정리해도 끝까지 지움 (12번)" 0 '' 'par 12 autoscope'
+clean
+
+############################################################ logs
+S=logs
+LA=$($G run -d --name l-both alpine sh -c 'echo out-1; echo err-1 >&2; sleep 1; echo out-2'); waitec $LA
+t L01 $S "표준 출력과 표준 에러를 나눠서 표시"           0 '' 'eq "$($G logs $LA 2>/dev/null | xargs)" "out-1 out-2" && eq "$($G logs $LA 2>&1 >/dev/null)" err-1'
+t L02 $S "logs -t: 줄마다 UTC 시각. 1초 간격이 그대로 보임" 0 '^20[0-9-]{8}T[0-9:]{8}[.][0-9]{9}Z out-1$' '$G logs -t $LA; a=$($G logs -t $LA 2>/dev/null | sed -n 1p | cut -d" " -f1); b=$($G logs -t $LA 2>/dev/null | sed -n 2p | cut -d" " -f1); d=$(( ($(date -d $b +%s%N) - $(date -d $a +%s%N)) / 1000000 )); echo "diff=${d}ms"; [ $d -ge 1000 ] && [ $d -lt 1300 ]'
+t L03 $S "logs <이름>, <ID 접두어>, --timestamps"         0 '' 'eq "$($G logs l-both 2>/dev/null | wc -l)" 2 && eq "$($G logs --timestamps ${LA:0:6} 2>/dev/null | wc -l)" 2'
+t L04 $S "저장 형식은 CRI 로그 형식"                      0 '' 'f=$ROOT/containers/$LA/container.log; cat $f; eq "$(grep -cE "^[0-9-]{10}T[0-9:]{8}[.][0-9]{9}Z (stdout|stderr) F (out|err)-[12]$" $f)" 3'
+t L05 $S "logs -f: 이미 끝난 컨테이너면 바로 반환"        0 'out-2' 'timeout 2 $G logs -f $LA'
+t L06 $S "logs -f: 끝날 때까지 이어서 표시하고 반환"      0 '^5$' 'id=$($G run -d alpine sh -c "for i in 1 2 3 4 5; do echo \$i; sleep 0.3; done") && $G logs -f $id'
+durchk L07 $S "logs -f 는 컨테이너가 끝난 뒤 바로 반환 (실행 1.5초)" 1500 3000
+t L08 $S "logs -f: 새 출력이 0.5초 안에 보임"             0 '^[0-9]+ms$' 'id=$($G run -d alpine sh -c "sleep 1; cat /proc/uptime; sleep 1"); $G logs -f $id | { read -r a _; read -r b _ </proc/uptime; d=$(echo "$a $b" | awk "{printf \"%d\", (\$2-\$1)*1000}"); echo "${d}ms"; [ "$d" -lt 500 ]; }'
+t L09 $S "logs -f 중 Ctrl+C: 조용히 끝나고 컨테이너는 계속 실행" 0 '!context|gocker:' 'id=$($G run -d alpine sleep 300) && timeout --preserve-status -s INT 1 $G logs -f $id && eq "$(obs $id)" RUNNING'
+t L10 $S "logs -f 중 rm -f 하면 끝남"                     0 '^started$' 'id=$($G run -d alpine sh -c "echo started; sleep 300"); (sleep 0.7; $G rm -f $id >/dev/null) & timeout 5 $G logs -f $id'
+t L11 $S "logs -f 로 --rm 컨테이너의 마지막 출력까지 보임" 0 '^bye$' 'id=$($G run -d --rm alpine sh -c "sleep 0.7; echo bye") && $G logs -f $id && waitgone $id'
+t L12 $S "줄바꿈 없는 출력(셸 프롬프트)도 바로 보임"      0 '^/ # ' 'id=$($G run -d -t alpine sh) && sleep 0.5 && $G logs $id'
+t L13 $S "큰 출력을 모두 기록 (20만 줄)"                  0 '' 'id=$($G run -d alpine seq 1 200000) && waitec $id && $G logs $id | cmp - <(seq 1 200000)'
+t L14 $S "종료 코드가 보이면 로그도 완성되어 있음 (20번, 4개씩 동시에)" 0 '' 'par 20 pipelog'
+t L15 $S "바이너리 출력도 그대로 되돌림 (1MB)"            0 '' 'id=$($G run -d alpine sh -c "head -c 1000000 /dev/urandom >/r; md5sum </r >&2; cat /r") && waitec $id && eq "$($G logs $id 2>/dev/null | md5sum)" "$($G logs $id 2>&1 >/dev/null)"'
+t L16 $S "/dev/stdout 을 다시 열어 써도 앞의 로그가 남음" 0 '' 'id=$($G run -d alpine sh -c "echo first; echo second >/dev/stdout; echo third") && waitec $id && eq "$($G logs $id | xargs)" "first second third"'
+t L17 $S "logs | head"                                    0 '^1$' 'id=$($G run -d alpine seq 1 200000) && waitec $id && $G logs $id | head -n 1'
+t L18 $S "포그라운드 컨테이너는 로그가 없다고 알림"       nz '포그라운드' '$G run --name l-fg alpine true && $G logs l-fg'
+t L19 $S "없는 컨테이너, 삭제한 컨테이너는 실패"          0 '' '! $G logs no-such-container && $G rm -f $LA && ! $G logs $LA'
+t L20 $S "인자가 없거나 둘이면 실패"                      0 '' '! $G logs && ! $G logs a b'
+t L21 $S "logs -h"                                        0 'Usage: gocker logs' '$G logs -h'
+t L22 $S "이 형식을 정하기 전 버전이 남긴 로그도 보임"    0 '' 'id=$($G create alpine true) && printf "old log\n" > $ROOT/containers/$id/container.log && eq "$($G logs $id)" "old log" && eq "$($G logs -t $id)" "old log"'
+clean
 
 ############################################################ 이미지 (레지스트리와 로컬 저장소. containerd를 쓰지 않는다)
 S=이미지

@@ -169,15 +169,14 @@ fi
 expect_contains "취소된 stop 후에도 running" "$IID" $GOCKER ps -q
 run_case "취소된 stop 후 rm -f" $GOCKER rm -f "$IID"
 
-# --- 8. run -d --rm 은 거부된다 (시작 직후 삭제되는 컨테이너를 만들지 않는다) ---
-expect_exit "run -d --rm 거부" 1 $GOCKER run -d --rm $ALPINE sleep 300
-n=$((n + 1))
-if [ -z "$($GOCKER ps -a -q)" ]; then
-  echo "PASS  거부된 run은 컨테이너를 남기지 않음"
-else
-  echo "FAIL  거부된 run이 컨테이너를 남김"
-  FAILED+=("거부된 run이 컨테이너를 남김")
-fi
+# --- 8. run -d --rm: 컨테이너가 끝나면 shim이 지운다 ---
+run_case "run -d --rm" $GOCKER run -d --rm --name e2e-autorm $ALPINE sleep 1
+expect_contains "run -d --rm 컨테이너가 running" "e2e-autorm" $GOCKER ps
+for _ in $(seq 1 50); do [ -z "$($GOCKER ps -a -q)" ] && break; sleep 0.1; done
+expect_eq "컨테이너가 끝나면 자동으로 삭제됨" "" "$($GOCKER ps -a -q)"
+run_case "같은 이름으로 다시 run -d --rm" $GOCKER run -d --rm --name e2e-autorm $ALPINE sleep 300
+run_case "run -d --rm 컨테이너 stop" $GOCKER stop -t 1 e2e-autorm
+expect_eq "stop이 반환하면 이미 삭제되어 있음" "" "$($GOCKER ps -a -q)"
 
 # --- 9. 이름은 유일해야 한다: 중복 생성 거부, 삭제 후 재사용 ---
 run_case "create --name" $GOCKER create --name e2e-dup $ALPINE sleep 300
@@ -292,8 +291,20 @@ XID=$LAST_OUT
 run_case "create -t 컨테이너 start" $GOCKER start e2e-tty2
 wait_exit e2e-tty2
 expect_eq "create -t 컨테이너의 종료 코드 기록" 6 "$(exit_of e2e-tty2)"
-expect_eq "터미널 출력이 container.log에 끝까지 남음" "IS-TTY 50000" "$(tr -d '\r' <"/var/lib/gocker/containers/$XID/container.log" | sed -n '1p;$p' | xargs)"
+expect_eq "터미널 출력이 로그에 끝까지 남음" "IS-TTY 50000" "$($GOCKER logs "$XID" | tr -d '\r' | sed -n '1p;$p' | xargs)"
 run_case "create -t 컨테이너 rm" $GOCKER rm e2e-tty2
+
+# --- 13. logs: 백그라운드 컨테이너의 출력을 시각, 출처와 함께 남기고 보여 준다 ---
+run_case "run -d (출력)" $GOCKER run -d --name e2e-logs $ALPINE sh -c 'echo out-1; echo err-1 >&2; sleep 1; echo out-2'
+sleep 0.3
+expect_contains "실행 중인 컨테이너의 logs" "^out-1$" $GOCKER logs e2e-logs
+expect_contains "logs -f 는 끝날 때까지 이어서 표시" "^out-2$" $GOCKER logs -f e2e-logs
+expect_contains "logs -t 는 줄마다 시각을 표시" "^20[0-9-]*T[0-9:.]*Z out-1$" $GOCKER logs -t e2e-logs
+expect_eq "표준 에러로 나온 출력은 표준 에러로 표시" "err-1" "$($GOCKER logs e2e-logs 2>&1 >/dev/null)"
+run_case "logs 확인한 컨테이너 rm" $GOCKER rm e2e-logs
+run_case "run (포그라운드)" $GOCKER run --name e2e-nolog $ALPINE true
+expect_exit "포그라운드 컨테이너의 logs 는 없다고 알림" 1 $GOCKER logs e2e-nolog
+run_case "포그라운드 컨테이너 rm" $GOCKER rm e2e-nolog
 expect_eq "남은 shim 없음" "" "$(pgrep -x gocker-shim)"
 
 # --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---

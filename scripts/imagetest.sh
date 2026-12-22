@@ -17,24 +17,25 @@ trap 'rm -rf "$OUT"' EXIT
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" > "$OUT/$2.result"; }  # PASS|FAIL 이름 설명
 
+logs_of() { "$G" logs "it-$1" 2>&1; }
+
 # svc <이름> <이미지> <준비 로그> <종료 로그> <종료 신호> <HTTP 포트와 경로 또는 -> [run 플래그...]
 # 백그라운드로 실행 → 준비 로그 확인 → (HTTP 확인) → stop → 이미지가 지정한 신호로 스스로 정리하며 끝났는지 확인
 svc() {
   local name=$1 image=$2 ready=$3 bye=$4 signal=$5 http=$6; shift 6
-  local id log t0 up=0 pid code= t1 t2 got
+  local id t0 up=0 pid code= t1 t2 got
   "$G" rm -f "it-$name" >/dev/null 2>&1
   t0=$(ms)
   if ! id=$("$G" run -d --name "it-$name" "$@" "$image" 2>"$OUT/$name.err"); then
     result FAIL "$name" "run 실패: $(tail -n 1 "$OUT/$name.err")"; return
   fi
-  log=$ROOT/containers/$id/container.log
   while [ $(( $(ms) - t0 )) -lt $(( READY_TIMEOUT * 1000 )) ]; do
-    grep -qE -- "$ready" "$log" 2>/dev/null && { up=1; break; }
+    logs_of "$name" | grep -aE -- "$ready" >/dev/null && { up=1; break; }
     sleep 0.2
   done
   t1=$(( $(ms) - t0 ))
   if [ $up -eq 0 ]; then
-    result FAIL "$name" "${READY_TIMEOUT}초 안에 준비되지 않음: $(tail -n 1 "$log" | cut -c1-200)"; "$G" rm -f "it-$name" >/dev/null; return
+    result FAIL "$name" "${READY_TIMEOUT}초 안에 준비되지 않음: $(logs_of "$name" | tail -n 1 | cut -c1-200)"; "$G" rm -f "it-$name" >/dev/null; return
   fi
   if [ "$http" != - ]; then
     pid=$("$G" ps -a | awk -v i="$id" '$1==i{print $4}')
@@ -46,8 +47,8 @@ svc() {
     result FAIL "$name" "HTTP $code (기대 200)"
   elif [ "$got" != "$signal" ]; then
     result FAIL "$name" "종료 신호 $got (기대 $signal)"
-  elif ! grep -qaE -- "$bye" "$log"; then
-    result FAIL "$name" "정상 종료 로그가 없음: $(tail -n 1 "$log" | cut -c1-200)"
+  elif ! logs_of "$name" | grep -aE -- "$bye" >/dev/null; then
+    result FAIL "$name" "정상 종료 로그가 없음: $(logs_of "$name" | tail -n 1 | cut -c1-200)"
   else
     result PASS "$name" "준비 ${t1}ms${code:+, HTTP $code}, $signal 로 ${t2}ms 만에 정상 종료"
   fi
