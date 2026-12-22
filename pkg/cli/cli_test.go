@@ -20,6 +20,8 @@ type mockRuntime struct {
 	stoppedIDs  []string
 	deletedIDs  []string
 	runOpts     []runtime.RunOptions
+	logOpts     map[string]runtime.LogOptions // 대상 → 옵션
+	logsErr     error
 	containers  []*runtime.ContainerMetadata
 	startErr    error
 	stopErr     error
@@ -103,7 +105,11 @@ func (m *mockRuntime) Get(ctx context.Context, id string) (*runtime.ContainerMet
 }
 
 func (m *mockRuntime) Logs(ctx context.Context, ref string, opts runtime.LogOptions) error {
-	return nil
+	if m.logOpts == nil {
+		m.logOpts = make(map[string]runtime.LogOptions)
+	}
+	m.logOpts[ref] = opts
+	return m.logsErr
 }
 
 func (m *mockRuntime) Shim(ctx context.Context, id string, ready func(error) error) error {
@@ -333,6 +339,35 @@ func TestDispatcher_RunRejectsDetachWithRm(t *testing.T) {
 	}
 }
 
+func TestDispatcher_Logs(t *testing.T) {
+	rt := &mockRuntime{}
+	d := NewDispatcher(rt, localImages(), nil)
+	for _, args := range [][]string{{"logs", "plain"}, {"logs", "-f", "-t", "short"}, {"logs", "--follow", "--timestamps", "long"}} {
+		if err := d.Execute(context.Background(), args); err != nil {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	for target, want := range map[string]bool{"plain": false, "short": true, "long": true} {
+		o := rt.logOpts[target]
+		if o.Follow != want || o.Timestamps != want || o.Stdout != os.Stdout || o.Stderr != os.Stderr {
+			t.Errorf("%s: %+v", target, o)
+		}
+	}
+
+	rt.logOpts = nil
+	for _, args := range [][]string{{"logs"}, {"logs", "a", "b"}} {
+		if err := d.Execute(context.Background(), args); err == nil || len(rt.logOpts) != 0 {
+			t.Errorf("%v must be rejected before reaching the runtime, err=%v", args, err)
+		}
+	}
+
+	// 로그가 없는 이유를 알려 준다
+	rt.logsErr = fmt.Errorf("container: %w", runtime.ErrNoLog)
+	if err := d.Execute(context.Background(), []string{"logs", "fg"}); err == nil || !strings.Contains(err.Error(), "포그라운드") {
+		t.Errorf("logs of a foreground container: %v", err)
+	}
+}
+
 func TestDispatcher_ContainerdSupplierLazy(t *testing.T) {
 	rt := &mockRuntime{}
 	supplierCalled := false
@@ -371,7 +406,7 @@ func TestDispatcher_ContainerdSupplierLazy(t *testing.T) {
 // -h는 요청한 도움말을 출력한 것이므로 실패가 아니다. 잘못된 플래그는 여전히 실패다.
 func TestDispatcher_HelpIsNotAnError(t *testing.T) {
 	d := NewDispatcher(&mockRuntime{}, &mockImages{}, nil)
-	for _, cmd := range []string{"create", "start", "run", "stop", "ps", "rm", "pull", "images", "rmi", "exec"} {
+	for _, cmd := range []string{"create", "start", "run", "stop", "ps", "logs", "rm", "pull", "images", "rmi", "exec"} {
 		out := captureStdout(t, func() {
 			if err := d.Execute(context.Background(), []string{cmd, "-h"}); err != nil {
 				t.Errorf("%s -h: %v", cmd, err)
