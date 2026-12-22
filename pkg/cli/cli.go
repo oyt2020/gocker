@@ -75,7 +75,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, args []string) error {
 	case "version":
 		return d.handleVersion(ctx, cmdArgs)
 	case shim.Command: // gocker가 내부에서만 쓰는 명령이라 도움말에 넣지 않는다
-		return d.handleShim(ctx, cmdArgs)
+		return d.handleShim(cmdArgs)
 	case "-h", "--help", "help":
 		d.printUsage()
 		return nil

@@ -29,10 +29,11 @@ func TestMain(m *testing.M) {
 }
 
 func fakeShim(id string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) // main과 같다
-	context.AfterFunc(ctx, stop)
+	// main은 첫 신호를 받은 뒤 기본 동작으로 되돌린다. 그래도 shim은 죽지 않아야 한다.
+	mainCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(mainCtx, stop)
 
-	ready, err := Enter()
+	ctx, ready, err := Enter()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -50,7 +51,7 @@ func fakeShim(id string) int {
 		fmt.Println("creation stopped")
 		_ = ready(ctx.Err())
 		return 1
-	default: // 컨테이너를 만들고 남아 있는 shim. SIGTERM을 세 번 받으면 끝난다
+	default: // 컨테이너를 만들고 남아 있는 shim. 종료 신호를 받으면 잠시 마무리한 뒤 끝난다
 		describe()
 		if err := ready(nil); err != nil {
 			fmt.Println("ready:", err)
@@ -130,16 +131,23 @@ func TestLaunch_DetachesFromGocker(t *testing.T) {
 	}
 }
 
-// 종료 신호를 받으면 ctx가 취소되지만, 마무리하는 동안 신호를 더 받아도 죽지 않는다
+// SIGHUP은 버린다. 종료 신호를 받으면 ctx가 취소되고, 마무리하는 동안 신호를 더 받아도 죽지 않는다.
 func TestLaunch_ShimSurvivesRepeatedSignals(t *testing.T) {
 	pid, logPath := launch(t)
-
-	for _, sig := range []syscall.Signal{syscall.SIGHUP, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGTERM} {
+	send := func(sig syscall.Signal) {
 		if err := syscall.Kill(pid, sig); err != nil {
 			t.Fatalf("send %s: %v", sig, err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
 	}
+
+	send(syscall.SIGHUP)
+	if log := readLog(t, logPath); strings.Contains(log, "first signal") {
+		t.Fatalf("SIGHUP must not stop the shim, log=%q", log)
+	}
+	send(syscall.SIGTERM)
+	send(syscall.SIGHUP)
+	send(syscall.SIGTERM)
 	var ws syscall.WaitStatus
 	if _, err := syscall.Wait4(pid, &ws, 0, nil); err != nil {
 		t.Fatalf("wait: %v", err)
@@ -206,7 +214,7 @@ func TestLaunch_CancelWaitsForCreationToStop(t *testing.T) {
 }
 
 func TestEnter_RejectsDirectRun(t *testing.T) {
-	if _, err := Enter(); !errors.Is(err, ErrNotLaunched) {
+	if _, _, err := Enter(); !errors.Is(err, ErrNotLaunched) {
 		t.Fatalf("Enter error = %v, want ErrNotLaunched", err)
 	}
 }

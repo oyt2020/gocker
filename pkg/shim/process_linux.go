@@ -120,25 +120,28 @@ func logTail(path string) string {
 	return strings.TrimSpace(string(data))
 }
 
-// Enter : `gocker shim`으로 실행된 프로세스가 가장 먼저 부른다. 컨테이너가 끝날 때까지 남아 있도록 준비하고,
-// 자신을 띄운 gocker에 결과를 알리는 함수를 반환한다. 그 함수는 한 번만 부를 수 있고, gocker가 이미 죽었으면 에러를 반환한다.
-func Enter() (notify func(result error) error, err error) {
+// Enter : `gocker shim`으로 실행된 프로세스가 가장 먼저 부른다. 컨테이너가 끝날 때까지 남아 있도록 준비하고 둘을 반환한다.
+//   - ctx    : 종료 요청(SIGINT / SIGTERM)을 받으면 취소된다
+//   - notify : 자신을 띄운 gocker에 결과를 알린다. 한 번만 부를 수 있고, gocker가 이미 죽었으면 에러를 반환한다
+func Enter() (ctx context.Context, notify func(result error) error, err error) {
 	fd, err := strconv.Atoi(os.Getenv(readyEnv))
 	if err != nil {
-		return nil, ErrNotLaunched
+		return nil, nil, ErrNotLaunched
 	}
 	_ = os.Unsetenv(readyEnv)
 	// 이 fd가 runc와 컨테이너로 넘어가면, shim이 닫아도 gocker는 컨테이너가 끝날 때까지 결과를 기다리게 된다
 	syscall.CloseOnExec(fd)
 	pipe := os.NewFile(uintptr(fd), "shim-ready")
 
-	// 첫 SIGINT / SIGTERM은 main이 ctx 취소로 바꾼다. 그 뒤에 온 신호나 SIGHUP(systemd가 세션을 정리할 때 SIGTERM과 함께 보낸다)에
-	// shim이 죽으면 종료 코드를 잃으므로 받아서 버린다. 무시(SIG_IGN)로 두면 runc가 물려받으므로 채널로 받는다.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	// shim이 컨테이너보다 먼저 죽으면 종료 코드를 잃으므로 다른 명령(main의 signalContext)과 다르게 처리한다. 첫 SIGINT / SIGTERM만
+	// ctx 취소로 바꾸고, 그 뒤에 온 신호와 SIGHUP(systemd가 세션을 정리할 때 SIGTERM과 함께 보낸다)은 받아서 버린다.
+	// 무시(SIG_IGN)로 두면 runc가 물려받으므로 채널로 받는다.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
+	ctx, _ = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
 	_ = os.WriteFile("/proc/self/comm", []byte(processName), 0) // 실패하면 이름이 "exe"로 보일 뿐이다
 
-	return func(result error) error {
+	return ctx, func(result error) error {
 		msg := readyOK
 		if result != nil {
 			msg = result.Error()
