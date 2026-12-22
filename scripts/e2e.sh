@@ -72,6 +72,10 @@ run_case "run -d 후 rm" $GOCKER rm "$DID"
 # --- 3. run (포그라운드) --rm ---
 expect_contains "run 포그라운드 --rm" "hello" $GOCKER run --rm alpine echo hello
 
+# --- 3-1. rootfs 해제: 아카이브에 적힌 권한과 소유자가 컨테이너 안에서 그대로 보인다 ---
+expect_contains "rootfs 특수 권한 보존 (/tmp 1777)" "^1777$" $GOCKER run --rm alpine stat -c %a /tmp
+expect_contains "rootfs 소유자 보존 (/etc/shadow 0:42)" "^0:42$" $GOCKER run --rm alpine stat -c %u:%g /etc/shadow
+
 # --- 4. run -t (포그라운드 + 가상 터미널) --rm ---
 # CI에는 실제 TTY가 없으므로 script(1)로 PTY를 붙여 터미널 경로를 검증한다
 expect_contains "run -t 포그라운드 --rm" "tty-ok" script -qec "$GOCKER run -t --rm alpine echo tty-ok" /dev/null
