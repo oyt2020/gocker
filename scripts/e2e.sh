@@ -305,6 +305,30 @@ run_case "logs 확인한 컨테이너 rm" $GOCKER rm e2e-logs
 run_case "run (포그라운드)" $GOCKER run --name e2e-nolog $ALPINE true
 expect_exit "포그라운드 컨테이너의 logs 는 없다고 알림" 1 $GOCKER logs e2e-nolog
 run_case "포그라운드 컨테이너 rm" $GOCKER rm e2e-nolog
+
+# --- 14. attach: 실행 중인 백그라운드 컨테이너에 붙었다가, 컨테이너를 그대로 두고 빠져나온다 ---
+# press <gocker 명령> <키...> : 100x30 터미널에서 gocker를 실행하고 키를 차례로 누르는 셸 명령을 만든다
+press() {
+  local cmd="$1" keys="" k; shift
+  for k in "$@"; do keys+="printf '$k'; sleep 0.3; "; done
+  echo "{ sleep 0.5; $keys } | script -qec 'stty cols 100 rows 30; $GOCKER $cmd' /dev/null"
+}
+DETACH='\020\021' # Ctrl+P, Ctrl+Q
+run_case "run -d -t (셸)" $GOCKER run -d -t --name e2e-att $ALPINE sh
+expect_contains "attach: 터미널 크기 전달" "^30 100" sh -c "$(press "attach e2e-att" 'stty size\r' "$DETACH")"
+expect_contains "빠져나온 뒤에도 running" "e2e-att" $GOCKER ps
+expect_contains "다시 붙으면 프롬프트가 바로 보임" "/ # " sh -c "$(press "attach e2e-att" "$DETACH")"
+expect_exit "붙은 채로 셸을 끝내면 그 종료 코드로 끝남" 7 sh -c "$(press "attach e2e-att" 'exit 7\r')"
+expect_eq "컨테이너의 종료 코드 기록" 7 "$(exit_of e2e-att)"
+expect_exit "끝난 컨테이너에는 붙을 수 없음" 1 $GOCKER attach e2e-att
+run_case "attach 확인한 컨테이너 rm" $GOCKER rm e2e-att
+run_case "run -d --rm (터미널 없음)" $GOCKER run -d --rm --name e2e-att2 $ALPINE sh -c 'sleep 1; echo late; exit 4'
+expect_exit "터미널 없는 컨테이너의 출력과 종료 코드" 4 $GOCKER attach e2e-att2
+expect_eq "attach가 받은 출력" "late" "$(cat "$TMP/$n.log")"
+expect_eq "--rm 컨테이너는 attach가 끝나면 지워져 있음" "" "$($GOCKER ps -a -q)"
+expect_contains "run -t: 처음부터 터미널 크기가 같음" "^30 100" sh -c "$(press "run -t --rm $ALPINE stty size")"
+run_case "run -t --rm | head: 받는 쪽이 먼저 끝남" bash -c "$GOCKER run -t --rm $ALPINE yes | head -n 1"
+expect_eq "그래도 컨테이너가 남지 않음" "" "$($GOCKER ps -a -q)"
 expect_eq "남은 shim 없음" "" "$(pgrep -x gocker-shim)"
 
 # --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---

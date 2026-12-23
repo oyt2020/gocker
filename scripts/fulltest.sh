@@ -77,6 +77,27 @@ pipelog(){ # 종료 코드가 보이자마자 읽어도 표준 출력과 표준 
   eq "$(clog "$id" 2>/dev/null | tail -n 1)" 20000 && eq "$(clog "$id" 2>&1 >/dev/null | tail -n 1)" 100
 }
 rmtty() { local id; id=$($G run -d -t alpine sh) && $G rm -f "$id" >/dev/null && gone "$id"; }
+DETACH='\020\021'                                                         # Ctrl+P, Ctrl+Q
+term()  { # term <명령> <키...> : 100x30 터미널에서 명령을 실행하고 키를 차례로 누른다. 키 대신 @열x행 이면 창 크기를 바꾼다. 화면을 출력하고 명령의 종료 코드를 반환한다
+  local cmd="$1" f k; shift; f=$(mktemp -u "$OUT/tty.XXXXXX")
+  { until [ -s "$f" ]; do sleep 0.02; done; sleep 0.5
+    for k; do
+      case "$k" in @*) k=${k#@}; stty -F "$(cat "$f")" cols "${k%x*}" rows "${k#*x}";; *) printf "$k";; esac
+      sleep 0.3
+    done
+  } | script -qec "stty cols 100 rows 30; tty >$f; $cmd" /dev/null | tr -d '\r'
+  return "${PIPESTATUS[1]}"
+}
+autoattach(){ # attach가 끝났을 때는 --rm 컨테이너가 이미 지워져 있어야 한다
+  local id; id=$($G run -d --rm alpine sh -c 'sleep 0.3; exit 8') || return 1
+  $G attach "$id"; eq "$?" 8 && gone "$id"
+}
+endattach(){ # 컨테이너가 끝나는 순간에 붙는다. 종료 코드를 받거나, 이미 끝났다고 알려야 한다
+  local id rc; id=$($G run -d alpine sh -c "sleep 0.0$1; exit 5") || return 1
+  timeout 10 $G attach "$id" 2>"$OUT/$id.err"; rc=$?
+  [ $rc = 5 ] || { [ $rc = 1 ] && grep -q "실행 중이 아닙니다" "$OUT/$id.err"; } || { echo "rc=$rc"; cat "$OUT/$id.err"; return 1; }
+}
+gap()   { $G logs -t "$1" | awk '{split($1, p, /[T:Z]/); s = p[2]*3600 + p[3]*60 + p[4]; if (NR > 1 && s - last > max) max = s - last; last = s} END{printf "%.2f\n", max}'; }  # 로그의 이웃한 두 줄 사이 가장 긴 시간 (초)
 fulldisk(){ # 로그를 쓸 디스크가 가득 찬 상황. 호출하는 쪽이 만든 마운트 네임스페이스 안에서만 작은 디스크로 바꾼다
   mount -t tmpfs -o size=16m tmpfs "$ROOT/containers" || return 1
   local id; id=$($G run -d -t alpine sh -c 'dd if=/dev/zero bs=4k count=5000 2>/dev/null; exit 9') || return 1
@@ -315,6 +336,11 @@ t R57 $S "SIGHUP이 연달아 와도 정리를 마침 (20번)"       0 '' 'par 2
 t R58 $S "nohup 으로 실행하면 SIGHUP에 멈추지 않음"      0 '^done$' 'nohup $G run --rm --name r-nohup alpine sh -c "sleep 1.5; echo done" & p=$!; sleep 0.8; kill -HUP $p; wait $p'
 t R59 $S "-t: 출력을 받는 쪽이 느려도 끝까지 전달"      0 '^13500$' '$G run -t --rm alpine seq 1 13500 | (sleep 1.5; cat) | tr -d "\r" | tail -n 1'
 t R60 $S "-t: 터미널을 모두 닫았다가 다시 열어도 출력 전달" 0 '^20000$' '$G run -t --rm alpine sh -c "exec <&- >&- 2>&-; sleep 0.5; seq 1 20000 >/dev/console" | tr -d "\r" | tail -n 1'
+t R61 $S "-t: 처음부터 사용자 터미널과 크기가 같음"         0 '^30 100$' 'term "$G run -t --rm alpine stty size"'
+t R62 $S "-it: 창 크기를 바꾸면 따라감"                     3 '^40 120$' 'term "$G run -it --rm alpine sh" @120x40 "stty size\r" "exit 3\r"'
+SNAP=$(snap)
+t R63 $S "-t --rm | head: 받는 쪽이 먼저 끝나도 컨테이너를 정리함" 0 '^143? ?0$' '$G run -t --rm alpine sh -c "trap \"exit 14\" TERM; while :; do echo y; sleep 0.05; done" | head -n 1; echo "${PIPESTATUS[*]}"; eq "$(snap)" "$SNAP"'
+t R64 $S "-t | head (--rm 없음): 종료 코드 기록"            0 '!gocker:' '$G run -t --name r-head alpine yes | head -n 1; id=$(idof r-head) && eq "$(st $id)" STOPPED && eq "$(ec $id)" 137'
 # 포그라운드 컨테이너를 밖에서 stop → 포그라운드 gocker는 128+SIGKILL=137로 종료
 $G run --name r-fg alpine sleep 300 >"$OUT/R39.bg" 2>&1 </dev/null &
 FG_JOB=$!
@@ -469,7 +495,7 @@ t V07 $S "stop: 컨테이너가 스스로 정리하고 끝남"         0 'TRAP-T
 t V08 $S "shim에 SIGTERM → 컨테이너가 정리하고 종료 코드 기록" 0 'TRAP-TERM' 'id=$($G run -d -t alpine sh -c "$TRAPCMD") && sleep 0.5 && kill -TERM $(shimof $id) && waitec $id && eq "$(ec $id)" 43 && clog $id'
 t V09 $S "rm -f 가 반환하면 흔적 없음 (20번, 4개씩 동시에)" 0 '' 'par 20 rmtty'
 t V10 $S "시작하지 않은 create -t 컨테이너 rm"           0 '' 'id=$($G create -t alpine sh) && shimof $id && $G rm $id && gone $id'
-t V11 $S "shim이 연 터미널은 하나뿐이고 콘솔 소켓은 닫혀 있음" 0 '' 'id=$($G run -d -t alpine sleep 300) && fds=$(ls -l /proc/$(shimof $id)/fd) && echo "$fds" && eq "$(echo "$fds" | grep -c ptmx)" 1 && eq "$(echo "$fds" | grep -c socket:)" 0 && eq "$(ls /tmp/gocker-console-* 2>/dev/null | wc -l)" 0'
+t V11 $S "shim이 연 터미널과 소켓(attach)은 하나씩이고 콘솔 소켓은 닫혀 있음" 0 '' 'id=$($G run -d -t alpine sleep 300) && fds=$(ls -l /proc/$(shimof $id)/fd) && echo "$fds" && eq "$(echo "$fds" | grep -c ptmx)" 1 && eq "$(echo "$fds" | grep -c socket:)" 1 && eq "$(ls /tmp/gocker-console-* 2>/dev/null | wc -l)" 0'
 t V12 $S "shim이 강제로 죽으면 터미널이 끊겨 셸은 끝남"  0 '' 'id=$($G run -d -t alpine sh) && sleep 0.5 && kill -KILL $(shimof $id) && sleep 0.5 && eq "$(obs $id)" STOPPED && eq "$(ec $id)" none && $G rm $id && gone $id'
 t V13 $S "shim이 강제로 죽어도 SIGHUP을 처리하지 않는 프로그램은 계속 실행, stop, rm 가능" 0 '' 'id=$($G run -d -t alpine sleep 300) && kill -KILL $(shimof $id) && sleep 0.5 && eq "$(obs $id)" RUNNING && $G stop -t 1 $id && eq "$(st $id)" STOPPED && $G rm $id && gone $id'
 t V14 $S "로그를 쓸 디스크가 가득 차도 컨테이너는 멈추지 않음" 0 '' 'unshare -m bash -c ". $H; fulldisk"'
@@ -515,6 +541,40 @@ t L20 $S "인자가 없거나 둘이면 실패"                      0 '' '! $G 
 t L21 $S "logs -h"                                        0 'Usage: gocker logs' '$G logs -h'
 t L22 $S "이 형식을 정하기 전 버전이 남긴 로그도 보임"    0 '' 'id=$($G create alpine true) && printf "old log\n" > $ROOT/containers/$id/container.log && eq "$($G logs $id)" "old log" && eq "$($G logs -t $id)" "old log"'
 clean
+
+############################################################ attach (실행 중인 백그라운드 컨테이너에 붙기)
+S=attach
+BA=$($G run -d -t --name b-sh alpine sh)
+t B01 $S "-t 컨테이너: 입력과 출력, 터미널 크기가 전달됨. Ctrl+P Ctrl+Q로 빠져나와도 계속 실행" 0 '^n-42$' 'term "$G attach b-sh" "stty size\r" "echo n-\$((6*7))\r" "$DETACH" | tee $OUT/b01 && grep -q "^30 100$" $OUT/b01 && grep -q "계속 실행 중" $OUT/b01 && eq "$(obs $BA)" RUNNING'
+t B02 $S "같은 크기로 다시 붙어도 프롬프트가 바로 보임"  0 '^.?/ # ' 'term "$G attach $BA" "$DETACH"'
+t B03 $S "Ctrl+C는 컨테이너에 전달됨"                    0 '^after-int$' 'term "$G attach b-sh" "sleep 100\r" "\003" "echo after-\$(echo int)\r" "$DETACH"'
+t B04 $S "붙어 있는 동안 창 크기를 바꾸면 따라감"        0 '^40 120$' 'term "$G attach b-sh" @120x40 "stty size\r" "$DETACH"'
+t B05 $S "Ctrl+P 뒤에 다른 키를 누르면 둘 다 전달됨"     0 '^10 78$' 'term "$G attach b-sh" "stty raw -echo; head -c 2 | od -An -tx1 | xargs; stty sane\r" "\020" "x" "$DETACH"'
+t B06 $S "빠져나온 뒤 사용자의 터미널이 원래대로 돌아옴" 0 '' 'term "stty -a >$OUT/b06.a; $G attach b-sh; stty -a >$OUT/b06.b" "$DETACH"; cmp $OUT/b06.a $OUT/b06.b'
+t B07 $S "두 명이 동시에 붙으면 같은 출력을 봄"          0 '' 'term "$G attach b-sh" "" "" "" "" "$DETACH" >$OUT/b07 & term "$G attach b-sh" "" "echo typed-by-\$(echo one)\r" "$DETACH" >/dev/null; wait; cat $OUT/b07; grep -q "^typed-by-one$" $OUT/b07'
+t B08 $S "셸을 끝내면 attach도 그 종료 코드로 끝남"      7 '' 'term "$G attach b-sh" "exit 7\r"'
+t B09 $S "그때 종료 코드가 기록되어 있음"                0 '' 'eq "$(ec $BA)" 7'
+t B10 $S "-t 없는 컨테이너: 출력을 출처별로 보여 주고 그 종료 코드로 끝남" 0 '' 'id=$($G run -d alpine sh -c "sleep 0.7; echo out; echo err >&2; exit 4") && { $G attach $id >$OUT/b10.o 2>$OUT/b10.e; eq "$?" 4; } && eq "$(cat $OUT/b10.o)" out && eq "$(cat $OUT/b10.e)" err'
+t B11 $S "-t 없는 컨테이너: Ctrl+C로 빠져나와도 계속 실행" 0 '계속 실행 중' 'id=$($G run -d alpine sleep 300) && timeout --preserve-status -s INT 1 $G attach $id && eq "$(obs $id)" RUNNING'
+t B12 $S "gocker attach가 SIGTERM, SIGHUP, SIGKILL로 끝나도 컨테이너는 계속 실행" 0 '' 'id=$($G run -d -t alpine sleep 300) && for s in TERM HUP KILL; do timeout --preserve-status -s $s 0.5 $G attach $id; done; eq "$(obs $id)" RUNNING && shimof $id'
+t B13 $S "attach | head: 터미널을 되돌리고, 컨테이너는 계속 실행" 0 '^y$' 'id=$($G run -d -t alpine sh -c "while :; do echo y; sleep 0.05; done") && term "stty -a >$OUT/b13.a; $G attach $id | head -n 1; stty -a >$OUT/b13.b"; cmp $OUT/b13.a $OUT/b13.b && eq "$(obs $id)" RUNNING'
+t B14 $S "붙어 있는 동안 stop: 마지막 출력과 종료 코드를 받음" 43 'TRAP-TERM' 'id=$($G run -d alpine sh -c "$TRAPCMD") && { (sleep 0.7; $G stop $id >/dev/null) & timeout 10 $G attach $id; }'
+t B15 $S "붙어 있는 동안 rm -f 하면 끝남 (137)"           137 '' 'id=$($G run -d -t alpine sleep 300) && { (sleep 0.7; $G rm -f $id >/dev/null) & timeout 10 $G attach $id; }'
+t B16 $S "--rm 컨테이너: attach가 끝나면 이미 지워져 있음 (20번, 4개씩 동시에)" 0 '' 'par 20 autoattach'
+t B17 $S "컨테이너가 끝나는 순간에 붙어도 멈추지 않음 (30번, 4개씩 동시에)" 0 '' 'seq 30 | xargs -P 4 -I{} bash -c ". $H; endattach \$(({} % 10))"'
+t B18 $S "출력을 받지 않는 사람이 있어도 컨테이너는 3초까지만 멈추고, 그 사람만 끊김" 0 '연결이 끊겼습니다' 'id=$($G run -d alpine sh -c "sleep 0.5; seq 1 200000") && { $G attach $id >/dev/null 2>$OUT/b18.err & p=$!; sleep 0.2; kill -STOP $p; $G attach $id | tail -n 1 >$OUT/b18.ok; g=$(gap $id); echo "gap=$g"; kill -CONT $p; wait $p; eq $? 1; } && cat $OUT/b18.err && eq "$(cat $OUT/b18.ok)" 200000 && awk "BEGIN{exit !($g < 4)}"'
+t B19 $S "입력을 읽지 않는 컨테이너에 크게 붙여넣어도 빠져나올 수 있음" 0 '계속 실행 중' 'id=$($G run -d -t alpine sleep 300) && { sleep 0.5; yes xxxxxxxxxxxxxxxxxxxx | head -c 500000; printf "$DETACH"; sleep 2; } | timeout 10 script -qec "$G attach $id" /dev/null | tail -c 200; eq "$(obs $id)" RUNNING'
+t B20 $S "파일로 준 큰 입력도 그대로 전달됨 (1MB)"       0 '' 'head -c 1000000 /dev/urandom | base64 -w 0 | head -c 1000000 >$OUT/b20; id=$($G run -d -t alpine sh -c "stty raw -echo; head -c 1000000 | md5sum") && sleep 0.5 && $G attach $id <$OUT/b20 | grep -q "$(md5sum <$OUT/b20)"'
+t B21 $S "shim이 강제로 죽으면 끊긴 것을 알리고 실패"    1 '연결이 끊겼습니다' 'id=$($G run -d -t alpine sleep 300) && { (sleep 0.7; kill -KILL $(shimof $id)) & timeout 10 $G attach $id; }'
+t B22 $S "그 컨테이너에는 다시 붙을 수 없다고 알림"      nz '붙을 수 없습니다' 'id=$($G run -d alpine sleep 300) && kill -KILL $(shimof $id) && sleep 0.2; $G attach $id'
+t B23 $S "포그라운드로 실행 중인 컨테이너는 거부"         0 '포그라운드' '$G run --name b-fg alpine sleep 300 & until [ "$(obs "$(idof b-fg)")" = RUNNING ]; do sleep 0.05; done; ! $G attach b-fg && $G stop -t 1 b-fg'
+t B24 $S "시작하지 않은 컨테이너, 끝난 컨테이너는 거부"   0 '실행 중이 아닙니다' 'id=$($G create -t alpine sh) && ! $G attach $id && ! $G attach b-sh'
+t B25 $S "없는 컨테이너, 인자가 없거나 둘이면 실패"       0 '' '! $G attach no-such-container && ! $G attach && ! $G attach a b'
+t B26 $S "attach -h"                                      0 'Usage: gocker attach' '$G attach -h'
+t B27 $S "소켓에는 root만 접속할 수 있음"                 0 '' 'id=$($G run -d alpine sleep 300) && eq "$(stat -c "%a %U" $ROOT/containers/$id/attach.sock)" "600 root"'
+t B28 $S "출력을 받지 않는 사람이 있어도 stop이 성공하고 종료 코드가 기록됨" 0 '' 'id=$($G run -d alpine sh -c "trap \"seq 1 100000; exit 43\" TERM; while :; do sleep 0.05; done") && { $G attach $id >/dev/null 2>&1 & p=$!; sleep 0.5; kill -STOP $p; $G stop $id; rc=$?; kill -KILL $p; eq $rc 0; } && eq "$(ec $id)" 43 && $G logs $id | tail -n 1 | grep -qx 100000'
+clean
+t B29 $S "남은 shim 없음"                                 0 '' 'eq "$(nshim)" 0'
 
 ############################################################ 이미지 (레지스트리와 로컬 저장소. containerd를 쓰지 않는다)
 S=이미지
