@@ -72,7 +72,9 @@ type fakeRunc struct {
 	output    string // start 시 컨테이너가 쓰는 출력
 	console   *fakeConsole
 	deleted   []string
-	onCreate  func() // Create 진입 시 호출 (호출 순서 검증용)
+	onCreate  func()                          // Create 진입 시 호출 (호출 순서 검증용)
+	onStart   func()                          // Start 진입 시 호출
+	newPTY    func() (master, slave *os.File) // 가상 터미널로 파이프 대신 쓸 것 (useRealPTY 참고)
 
 	keepRunning   bool            // true면 start 후 종료하지 않고 running 상태로 남는다
 	ignoreSignals map[string]bool // 받아도 종료하지 않는 신호
@@ -272,12 +274,15 @@ func (f *fakeRunc) Create(ctx context.Context, id, bundleDir, pidFile string, io
 		}
 	}
 	if ioOpts != nil && ioOpts.ConsoleSocket != "" {
-		r, w, err := os.Pipe()
+		master, slave, err := os.Pipe()
 		if err != nil {
 			return err
 		}
+		if f.newPTY != nil {
+			master, slave = f.newPTY()
+		}
 		f.console.mu.Lock()
-		f.console.master, f.console.slave = r, w
+		f.console.master, f.console.slave = master, slave
 		f.console.mu.Unlock()
 	} else {
 		f.console = nil
@@ -292,6 +297,9 @@ func (f *fakeRunc) Start(ctx context.Context, id string) error {
 	defer f.mu.Unlock()
 	if f.startErr != nil {
 		return f.startErr
+	}
+	if f.onStart != nil {
+		f.onStart()
 	}
 	// 컨테이너가 출력을 쓰고 곧바로 종료한 상황: 컨테이너 쪽이 닫혀 읽는 쪽도 끝난다
 	if f.output != "" {

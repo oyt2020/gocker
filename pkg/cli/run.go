@@ -5,9 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/oyt2020/gocker/pkg/runtime"
-	"golang.org/x/term"
 )
 
 func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
@@ -88,16 +89,18 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 		if *tty || *interactive {
 			opts.Stdin = os.Stdin
 		}
+		// 출력을 받던 쪽이 먼저 끝나면(`run -t ... | head`) gocker의 쓰기가 실패하면서 SIGPIPE가 온다. 기본 동작대로 죽으면 돌볼 프로세스가
+		// 없는 컨테이너가 남으므로, 터미널 창이 닫혔을 때처럼 컨테이너를 끝내고 정리한다.
+		ctx, _ = signal.NotifyContext(ctx, syscall.SIGPIPE)
 	}
 
-	// 포그라운드 + TTY: 현재 터미널을 raw 모드로 전환 (키 입력을 컨테이너 PTY로 그대로 전달)
+	// 포그라운드 + TTY: 현재 터미널을 raw 모드로 전환하고 (키 입력을 컨테이너 PTY로 그대로 전달) 크기를 컨테이너에 맞춘다.
 	// Run은 반환 전에 출력 복사를 끝내므로, 반환 직후의 복구 시점에는 컨테이너 출력이 더 이상 쓰이지 않는다.
 	// 복구는 defer가 아니라 Run 직후 명시적으로 호출한다 (아래 os.Exit는 defer를 실행하지 않음).
 	restore := func() {}
 	if *tty && !*detach {
-		if r, err := makeRawTerminal(os.Stdin); err == nil {
-			restore = r
-		} // 전환 실패 시 raw 모드 없이 진행 (기존 동작 유지)
+		opts.TerminalSizes = terminalSizes(os.Stdout, os.Stdin)
+		restore = makeRawTerminal(os.Stdin)
 	}
 
 	result, err := d.rt.Run(ctx, opts)
@@ -116,17 +119,4 @@ func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
 	}
 
 	return nil
-}
-
-// makeRawTerminal : f가 터미널이면 raw 모드로 전환하고 복구 함수를 반환한다 (터미널이 아니면 아무것도 하지 않음)
-func makeRawTerminal(f *os.File) (restore func(), err error) {
-	fd := int(f.Fd())
-	if !term.IsTerminal(fd) {
-		return func() {}, nil
-	}
-	oldState, err := term.MakeRaw(fd)
-	if err != nil {
-		return nil, err
-	}
-	return func() { _ = term.Restore(fd, oldState) }, nil
 }

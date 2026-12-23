@@ -22,8 +22,8 @@ type RunOptions struct {
 	CreateOptions
 	Detach bool
 
-	// 아래 셋은 포그라운드 실행에서만 쓴다. detach된 컨테이너는 gocker보다 오래 살기 때문에 gocker의 입출력에 연결하지 않는다:
-	// 입력은 없고(attach가 아직 없다) 출력은 container.log로 간다.
+	// 아래는 포그라운드 실행에서만 쓴다. detach된 컨테이너는 gocker보다 오래 살기 때문에 gocker의 입출력에 연결하지 않는다.
+	// 그 입출력은 shim이 맡는다.
 
 	// Stdin 컨테이너에 전달할 입력 (nil이면 전달하지 않고, 컨테이너의 stdin은 /dev/null이 된다)
 	//   - terminal 모드   : PTY master로 복사한다
@@ -33,6 +33,9 @@ type RunOptions struct {
 	// terminal 모드가 아닐 때 *os.File이면 컨테이너에 직접 연결하고, 그 밖의 Writer면 파이프로 받아 옮긴다.
 	Stdout io.Writer
 	Stderr io.Writer
+	// TerminalSizes 사용자 터미널의 크기. terminal 모드에서 컨테이너의 가상 터미널을 여기에 맞춘다. 없으면 nil이다.
+	// 지금 크기가 들어 있어야 하고, 바뀔 때마다 새 크기를 넣는다.
+	TerminalSizes <-chan TerminalSize
 }
 
 // RunResult Run 결과
@@ -103,7 +106,9 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 
 	// 어느 경로로 반환하든 그 전에 출력을 모두 옮긴다. 그래서 호출자가 곧바로 자기 터미널의 raw 모드를 풀어도 컨테이너의 출력이 섞이지 않는다.
 	defer func() { _ = proc.closeOutput() }()
-	proc.copyInput(opts.Stdin)
+	if proc.terminal != nil {
+		feedTerminal(proc.terminal, opts.Stdin, opts.TerminalSizes)
+	}
 
 	if err := r.start(ctx, id); err != nil {
 		err = fmt.Errorf("start container: %w", err)

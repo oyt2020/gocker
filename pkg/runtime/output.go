@@ -66,7 +66,8 @@ func (c *outputCopier) copyTo(dst io.Writer) (writeErr error) {
 		n, err := c.src.Read(buf)
 		if n > 0 {
 			// 쓰지 못해도(디스크가 가득 참, 터미널 창이 닫힘) 계속 읽는다. 읽기를 멈추면 컨테이너까지 멈춘다.
-			if _, err := dst.Write(buf[:n]); err != nil && writeErr == nil {
+			// 받는 쪽이 그만 받기로 한 것(EPIPE, 예: `| head`)은 잘못된 것이 아니므로 에러로 남기지 않는다.
+			if _, err := dst.Write(buf[:n]); err != nil && writeErr == nil && !errors.Is(err, syscall.EPIPE) {
 				writeErr = fmt.Errorf("container output was not fully written: %w", err)
 			}
 		}
