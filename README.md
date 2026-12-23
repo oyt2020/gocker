@@ -2,8 +2,8 @@
 
 Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 이미지를 직접 내려받아 OCI 번들(`config.json` + `rootfs`)을 만들고, runc를 제어해 컨테이너를 실행한다.
 
-- 상주 데몬이 없다. 명령 한 번이 프로세스 한 번이다. 백그라운드 컨테이너에만 shim이라는 작은 프로세스가 하나씩 붙어, 컨테이너가 끝날 때까지 출력과 종료 코드를 기록한다.
-- 컨테이너 라이프사이클 명령(`create`, `start`, `run`, `stop`, `ps`, `logs`, `rm`)은 containerd 없이 동작한다.
+- 상주 데몬이 없다. 명령 한 번이 프로세스 한 번이다. 백그라운드 컨테이너에만 shim이라는 작은 프로세스가 하나씩 붙어, 컨테이너가 끝날 때까지 입출력을 중계하고 출력과 종료 코드를 기록한다.
+- 컨테이너 라이프사이클 명령(`create`, `start`, `run`, `stop`, `ps`, `logs`, `attach`, `rm`)은 containerd 없이 동작한다.
 - 이미지 명령(`pull`, `images`, `rmi`)은 레지스트리와 직접 통신하고 자체 저장소를 쓴다. 역시 containerd가 필요 없다.
 - `exec`와 `version`은 Phase 1에서 만든 containerd 기반 구현을 쓴다.
 
@@ -15,6 +15,7 @@ Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 �
 | [`stop`](#gocker-stop) | 실행 중인 컨테이너를 중지한다 | runc |
 | [`ps`](#gocker-ps) | 컨테이너 목록을 출력한다 | runc |
 | [`logs`](#gocker-logs) | 백그라운드 컨테이너의 출력을 보여 준다 | 저장된 로그 |
+| [`attach`](#gocker-attach) | 실행 중인 백그라운드 컨테이너에 붙어 출력을 보고 입력한다 | shim |
 | [`rm`](#gocker-rm) | 컨테이너를 삭제한다 | runc |
 | [`pull`](#gocker-pull) | 이미지를 내려받는다 | 레지스트리, 이미지 저장소 |
 | [`images`](#gocker-images) | 내려받은 이미지 목록을 출력한다 | 이미지 저장소 |
@@ -101,6 +102,11 @@ sudo ./gocker run -it --rm alpine sh
 ```
 
 ```bash
+sudo ./gocker run -d -t --name shell alpine sh
+sudo ./gocker attach shell
+```
+
+```bash
 sudo ./gocker run -d --name my-box alpine sleep 300
 ```
 
@@ -134,7 +140,7 @@ sudo ./gocker rm my-box
 
 ### 컨테이너 지정
 
-`start`, `stop`, `logs`, `rm`은 컨테이너를 세 가지 방법으로 지정할 수 있다.
+`start`, `stop`, `logs`, `attach`, `rm`은 컨테이너를 세 가지 방법으로 지정할 수 있다.
 
 | 방법 | 예 |
 |---|---|
@@ -157,7 +163,7 @@ sudo ./gocker rm my-box
 | 경로 | 내용 |
 |---|---|
 | `/var/lib/gocker/state/` | 컨테이너 레코드(`<id>.json`)와 잠금 파일 |
-| `/var/lib/gocker/containers/<id>/` | OCI 번들(`config.json`, `rootfs/`)과 로그(`container.log`, `runc.log`, `shim.log`) |
+| `/var/lib/gocker/containers/<id>/` | OCI 번들(`config.json`, `rootfs/`), 로그(`container.log`, `runc.log`, `shim.log`), `attach`가 접속하는 소켓(`attach.sock`) |
 | `/var/lib/gocker/images/` | 내려받은 이미지 (OCI Image Layout) |
 
 ---
@@ -204,7 +210,7 @@ gocker create --rootfs assets/alpine-minirootfs.tar.gz sh
 5. 이미지 설정과 플래그를 합쳐 OCI 런타임 명세(`config.json`)를 만든다.
 6. 컨테이너를 끝까지 맡을 shim 프로세스를 띄운다. shim이 `runc create`를 실행하고, 컨테이너의 출력을 기록하고, 컨테이너가 끝나면 종료 코드를 남긴다. `-t`면 가상 터미널도 shim이 유지한다.
 
-도중에 실패하면 만든 것을 역순으로 되돌린다. 컨테이너의 출력은 [`gocker logs`](#gocker-logs)로 볼 수 있다.
+도중에 실패하면 만든 것을 역순으로 되돌린다. 컨테이너의 출력은 [`gocker logs`](#gocker-logs)로 볼 수 있고, 시작한 뒤에는 [`gocker attach`](#gocker-attach)로 붙을 수 있다.
 
 ---
 
@@ -305,7 +311,9 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 | `-i` | gocker의 표준 입력 | 현재 터미널 | 컨테이너의 종료 코드 |
 | `-t`, `-it` | 가상 터미널 | 가상 터미널 | 컨테이너의 종료 코드 |
 | `-d` | 연결하지 않음 | 저장 ([`logs`](#gocker-logs)로 확인) | 0 (컨테이너의 종료 코드는 `ps -a`로 확인) |
-| `-d -t` | 가상 터미널. 아직 입력할 방법은 없다 | 위와 같음 | 위와 같음 |
+| `-d -t` | 가상 터미널 ([`attach`](#gocker-attach)로 붙어서 입력) | 위와 같음 | 위와 같음 |
+
+`-t`로 만든 가상 터미널은 사용자의 터미널과 크기가 같다. 실행하는 동안 창 크기를 바꾸면 컨테이너 안의 프로그램에도 전달된다. `-d -t`는 `attach`로 붙었을 때부터 그렇다.
 
 ### 종료 코드
 
@@ -320,7 +328,7 @@ gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'
 
 ### 실행 중 Ctrl+C
 
-포그라운드 `run` 중에 gocker가 SIGINT나 SIGTERM을 받거나 터미널 창이 닫히면(SIGHUP) 컨테이너를 중지한다.
+포그라운드 `run` 중에 gocker가 SIGINT나 SIGTERM을 받거나 터미널 창이 닫히면(SIGHUP) 컨테이너를 중지한다. `gocker run -t ... | head`처럼 출력을 받던 쪽이 먼저 끝났을 때도 같다.
 
 1. 컨테이너에 종료 신호(기본 SIGTERM)를 보낸다.
 2. 2초 안에 끝나지 않으면 SIGKILL을 보낸다.
@@ -489,6 +497,55 @@ gocker logs -f -t my-box
 | 출처 | `stdout` 또는 `stderr` |
 | `F` 또는 `P` | `F`는 줄이 끝났다는 뜻이다. `P`는 줄바꿈 없이 나온 출력이고, 같은 출처의 다음 줄이 이어진다 |
 | 내용 | 나머지 전부 |
+
+---
+
+## gocker attach
+
+실행 중인 백그라운드 컨테이너(`run -d`, `create` 뒤의 `start`)에 붙는다. 붙은 뒤에 나오는 출력을 보여 주고, 가상 터미널(`-t`)이 있는 컨테이너에는 입력도 전달한다.
+
+### Usage
+
+```bash
+gocker attach CONTAINER
+```
+
+### Examples
+
+```bash
+gocker run -d -t --name box alpine sh
+gocker attach box
+```
+
+### 빠져나오기
+
+컨테이너를 그대로 두고 나오는 방법은 가상 터미널이 있는지에 따라 다르다.
+
+| 컨테이너 | 빠져나오는 방법 | Ctrl+C를 누르면 |
+|---|---|---|
+| `-t`로 만듦 | Ctrl+P와 Ctrl+Q를 차례로 누른다 | 컨테이너 안의 프로그램에 전달된다 |
+| `-t` 없이 만듦 | Ctrl+C를 누른다 | 빠져나온다. 컨테이너는 계속 실행된다 |
+
+터미널 창을 닫거나 네트워크가 끊겨도 컨테이너는 계속 실행된다. 다시 붙으면 된다.
+
+### 종료 코드
+
+| 상황 | gocker의 종료 코드 |
+|---|---|
+| 붙어 있는 동안 컨테이너가 끝남 | 컨테이너의 종료 코드 |
+| 컨테이너를 두고 빠져나옴 | 0 |
+| 붙지 못했거나 연결이 끊김 | 1 |
+
+### 동작 방식
+
+1. 컨테이너를 맡은 shim이 열어 둔 유닉스 소켓(`attach.sock`)에 접속한다. root만 접속할 수 있다.
+2. 가상 터미널이 있으면 크기를 사용자의 터미널에 맞춘다. 이때 컨테이너의 프로그램이 화면을 다시 그리므로 셸의 프롬프트가 바로 보인다.
+3. shim이 컨테이너의 출력을 보내 주고, 사용자의 입력과 창 크기를 컨테이너에 전달한다.
+4. 컨테이너가 끝나면 shim이 종료 코드를 알려 준다. 이때는 종료 코드가 이미 기록되어 있고, `--rm`이면 컨테이너가 지워져 있다.
+
+- 여러 명이 동시에 붙을 수 있다. 모두 같은 출력을 보고 같은 터미널에 입력한다. 크기는 마지막에 바꾼 사람을 따른다.
+- 붙기 전에 나온 출력은 [`logs`](#gocker-logs)로 본다. 붙어 있는 동안의 출력도 로그에 그대로 남는다.
+- 포그라운드 `run`으로 실행 중인 컨테이너에는 붙을 수 없다. 맡은 shim이 없기 때문이다.
 
 ---
 
@@ -733,13 +790,15 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 
 | 항목 | 현재 동작 |
 |---|---|
-| `run -d -t`, `create -t`로 만든 컨테이너 | 계속 실행되고 출력도 남지만, 실행 중인 컨테이너에 입력할 방법이 아직 없다 |
+| 포그라운드 `run -it` | 도중에 컨테이너를 두고 빠져나올 수 없다. 그러려면 `run -d -t`로 실행하고 `attach`로 붙는다 |
+| `attach`에서 Ctrl+P (셸의 이전 명령) | 빠져나오는 키의 앞부분이라, 다음 키를 누를 때 함께 전달된다 |
+| `attach`로 붙은 사람이 출력을 받지 않음 (gocker를 Ctrl+Z로 멈춤, 네트워크가 끊김 등) | 컨테이너의 출력도 한 번 최대 3초 멈춘다. 그 뒤에는 그 사람만 끊는다 |
+| 화면 전체를 쓰는 프로그램(`vi`, `top`)에서 빠져나옴 | 그 화면이 터미널에 남는다. `reset`으로 지운다 |
 | shim이 강제로 죽은 컨테이너 | 계속 실행되고 `stop`, `rm`도 되지만, 그 뒤의 출력과 종료 코드는 남지 않는다. 컨테이너의 출력이 실패하므로 그것을 오류로 다루는 프로그램은 끝날 수 있다. `--rm`이어도 지워지지 않는다 |
 | 로그 파일 | 크기 제한이 없다. 출력이 많은 컨테이너를 오래 실행하면 디스크를 계속 쓴다 |
 | 중지된 컨테이너 | 다시 시작할 수 없다 |
 | 포그라운드 `run` 중 SIGINT | 컨테이너에는 종료 신호(기본 SIGTERM)로 전달된다 |
 | Ctrl+C 뒤 유예 시간(2초) 중에 한 번 더 Ctrl+C | gocker가 즉시 끝나고 컨테이너가 남을 수 있다 |
-| `run -t`의 출력을 받는 쪽이 먼저 끝남 (`gocker run -t --rm ... \| head`) | gocker가 즉시 끝난다. `--rm`이 동작하지 않아 컨테이너가 남는다. `-t`가 없으면 괜찮다 |
 | 네트워크 | 컨테이너는 외부와 통신할 수 없고, 호스트에서 컨테이너에 접속할 수도 없다 |
 | 이미지의 `User` | 따르지 않고 root로 실행한다. 경고를 출력한다. elasticsearch처럼 root 실행을 스스로 거부하는 이미지는 쓸 수 없다 |
 | 디스크 | 컨테이너마다 이미지의 파일을 복사한다. 큰 이미지는 생성에 시간이 걸린다 |
