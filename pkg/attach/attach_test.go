@@ -218,18 +218,25 @@ func TestAttach_InputWithoutTerminalIsIgnored(t *testing.T) {
 // 출력을 받아 가지 않는 사람은 잠시 기다린 뒤 끊는다. 여럿이어도 컨테이너는 한 번만 기다리고, 다른 사람은 모두 받는다.
 func TestAttach_StalledUsersAreDropped(t *testing.T) {
 	server, path := listen(t)
-	server.stall = 300 * time.Millisecond
+	server.stall = 500 * time.Millisecond
 	server.Serve(nil)
-	stalled := []*Client{join(t, server, path), join(t, server, path), join(t, server, path)}
+	var stalled []*Client
+	for range 5 {
+		stalled = append(stalled, join(t, server, path))
+	}
 	good := watch(join(t, server, path))
 
 	chunk, stdout := strings.Repeat("x", 32*1024), server.Stdout(io.Discard)
-	begin := time.Now()
+	var waits []time.Duration // 출력이 막힌 시간들. 전체 시간은 느린 컴퓨터에서 얼마든지 길어질 수 있으므로 재지 않는다.
 	for range 100 {
+		begin := time.Now()
 		write(t, stdout, chunk)
+		if elapsed := time.Since(begin); elapsed >= server.stall {
+			waits = append(waits, elapsed)
+		}
 	}
-	if elapsed := time.Since(begin); elapsed < server.stall || elapsed > 2*server.stall {
-		t.Errorf("the container waited %s for stalled users, want about %s", elapsed, server.stall)
+	if len(waits) != 1 || waits[0] > 3*server.stall { // 차례로 기다리면 5배가 된다
+		t.Errorf("the container waited %v for stalled users, want %s once", waits, server.stall)
 	}
 	server.Finish(3)
 
@@ -251,12 +258,18 @@ func TestAttach_OutputSurvivesClose(t *testing.T) {
 	defer close(terminal.stuck)
 	server.Serve(terminal)
 	client := join(t, server, path)
-	write(t, client, strings.Repeat("x", 100_000))
+	for range 2 { // 첫 번째에서 막히므로 두 번째는 소켓에 남는다
+		write(t, client, strings.Repeat("x", 50_000))
+	}
 
 	write(t, server.Stdout(io.Discard), "last words")
 	server.Finish(5)
 	if got := <-watch(client); got != (seen{"last words", "", 5, nil}) {
 		t.Fatalf("got %+v", got)
+	}
+	// 읽지 않은 입력이 있는 채로 닫으면 커널이 이 에러를 남긴다. 이 상황을 제대로 만들었는지 확인한다.
+	if _, err := client.conn.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("read after the exit code = %v, want ECONNRESET", err)
 	}
 }
 

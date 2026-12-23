@@ -102,7 +102,7 @@ func (r *countingReader) Read(p []byte) (int, error) {
 
 // 큰 파일을 입력으로 주어도 메모리에 모두 쌓지 않고, 잃어버리지도 않는다
 func TestDetachReader_LimitsPendingInput(t *testing.T) {
-	want := bytes.Repeat([]byte("0123456789abcdef"), 2*maxPendingInput/16)
+	want := bytes.Repeat([]byte("0123456789abcdef"), (maxPendingInput+1<<20)/16)
 	input := &countingReader{Reader: bytes.NewReader(want)}
 	r := newDetachReader(input, func() {})
 	for before := int64(-1); before != input.taken.Load(); time.Sleep(50 * time.Millisecond) { // 더 읽지 않을 때까지

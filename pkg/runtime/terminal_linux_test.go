@@ -261,11 +261,30 @@ func TestAttach_ReturnsAfterShimFinishes(t *testing.T) {
 	}
 }
 
+// runTalking : 테스트가 끝날 때까지 출력을 계속하는 백그라운드 컨테이너. 언제 붙어도 새로 나오는 출력이 있다.
+func (e *testEnv) runTalking(t *testing.T) string {
+	t.Helper()
+	e.runc.holdOutput = true
+	id := e.runDetached(t)
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+				_ = e.runc.write(logs.Stdout, "x")
+			}
+		}
+	}()
+	return id
+}
+
 // 반환한 뒤에는 출력을 쓰지 않는다. 호출자는 곧바로 터미널을 되돌리고 자기 메시지를 출력한다.
 func TestAttach_WaitsForOutputInProgress(t *testing.T) {
 	e := liveShimEnv(t, nil)
-	e.runc.holdOutput = true
-	id := e.runDetached(t)
+	id := e.runTalking(t)
 	ctx, leave := context.WithCancel(context.Background())
 	defer leave()
 	var written atomic.Bool
@@ -275,7 +294,6 @@ func TestAttach_WaitsForOutputInProgress(t *testing.T) {
 		written.Store(true)
 		return len(p), nil
 	})
-	time.AfterFunc(50*time.Millisecond, func() { _ = e.runc.write(logs.Stdout, "output") })
 	if result, err := e.rt.Attach(ctx, id, AttachOptions{Stdout: slow, Stderr: slow}); err != nil || !result.Detached {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
@@ -287,20 +305,7 @@ func TestAttach_WaitsForOutputInProgress(t *testing.T) {
 // 출력을 받던 쪽이 먼저 끝나면(`| head`) 빠져나온 것으로 본다
 func TestAttach_ReaderGone(t *testing.T) {
 	e := liveShimEnv(t, nil)
-	e.runc.holdOutput = true
-	id := e.runDetached(t)
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			case <-time.After(time.Millisecond):
-				_ = e.runc.write(logs.Stdout, "x")
-			}
-		}
-	}()
+	id := e.runTalking(t)
 	gone := writerFunc(func([]byte) (int, error) { return 0, syscall.EPIPE })
 	result, err := e.rt.Attach(context.Background(), id, AttachOptions{Stdout: gone, Stderr: gone})
 	if err != nil || !result.Detached {
