@@ -111,7 +111,7 @@ func (d *Dispatcher) printUsage() {
 }
 
 func (d *Dispatcher) handleVersion(ctx context.Context, _ []string) error {
-	fmt.Println("gocker version: 0.3.0 (Phase 2 - OCI / runc engine, OCI images)")
+	fmt.Println("gocker version: 0.4.0 (Phase 2 - OCI / runc engine, OCI images, container shim)")
 
 	c, err := d.ctdSupplier()
 	if err != nil {
