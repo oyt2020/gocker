@@ -1,7 +1,6 @@
 # Gocker Phase 2 운영 정책
 
-- 기준: `phase2_clean` 브랜치, 커밋 `e8bf747` (2026-11-17)
-- 이후 변경: 이미지와 rootfs 아카이브에 관한 규칙은 `phase2_image`, shim에 관한 규칙은 `phase2_daemon` 브랜치 기준이다 (2026-12-22)
+- 기준: 버전 0.4.0 (`phase2_daemon` 브랜치, 2026-12-23)
 - 관련 문서: [아키텍처](architecture.md), [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md)
 
 코드가 지키는 규칙을 주제별로 모았다. 왜 그렇게 정했는지는 [설계 결정 기록](decisions.md)에 있다.
@@ -316,5 +315,6 @@ ctx를 가장 먼저 확인한다. 취소로 runc가 죽으면 stderr의 내용�
 | `stallTimeout` | 3초 | [attach/server.go](../pkg/attach/server.go) | `attach`로 붙은 사람이 출력을 받지 않을 때 끊기까지 기다리는 시간. `defaultShimExitTimeout`보다 짧아야 `stop`이 실패하지 않는다 |
 | `redrawDelay` | 50ms | [attach/server.go](../pkg/attach/server.go) | 붙을 때 바꾼 크기를 되돌리기까지의 시간 |
 | `detachTimeout` | 500ms | [cli/terminal.go](../pkg/cli/terminal.go) | 빠져나오는 키를 누르기 전의 입력을 마저 보내는 시간 |
+| `responseHeaderTimeout` | 30초 | [registry/client.go](../pkg/registry/client.go) | `pull`에서 레지스트리의 응답이 시작되기를 기다리는 시간 |
 | `consoleMasterTimeout` | 5초 | [console_linux.go](../pkg/runc/console_linux.go) | `runc create` 뒤 PTY master 수신 대기 |
 | `minIDPrefixLen` | 4 | [resolve.go](../pkg/runtime/resolve.go) | ID 접두어로 인정하는 최소 길이 |

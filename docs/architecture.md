@@ -1,9 +1,8 @@
 # Gocker Phase 2 아키텍처
 
-- 기준: `phase2_clean` 브랜치, 커밋 `e8bf747` (2026-11-17)
-- 이후 변경: 이미지 관련 구조는 `phase2_image`, shim은 `phase2_daemon` 브랜치 기준이다 (2026-12-22)
-- 범위: 이미지를 직접 받아 OCI 번들을 만들고 runc CLI로 컨테이너를 제어하는 Phase 2 구조
-- 관련 문서: [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md), [테스트 보고서](phase2-image-test-report.md)
+- 기준: 버전 0.4.0 (`phase2_daemon` 브랜치, 2026-12-23)
+- 범위: 이미지를 직접 받아 OCI 번들을 만들고, runc CLI로 컨테이너를 제어하고, 백그라운드 컨테이너를 shim에 맡기는 Phase 2 구조
+- 관련 문서: [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md), [테스트 보고서](phase2-shim-test-report.md)
 
 ## 1. 한눈에 보기
 
@@ -250,14 +249,14 @@ TTY가 없는 포그라운드에서는 복사 고루틴을 두지 않고 파일 
 
 ## 8. 테스트 구조
 
-| 종류 | 위치 | 실행 환경 | 규모 (`b650000`) |
+| 종류 | 위치 | 실행 환경 | 규모 (0.4.0) |
 |---|---|---|---|
-| 단위 테스트 | 각 패키지의 `*_test.go` | root 불필요. `runtime`은 가짜 runc와 가짜 reaper로, `image`와 `registry`는 가짜 레지스트리로 검증 | 하위 테스트 포함 213개 통과 |
-| E2E | [scripts/e2e.sh](../scripts/e2e.sh) | root, 실제 runc, 네트워크 | 58개 케이스 |
-| 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. 호스트의 gocker 컨테이너를 모두 지우고 containerd를 잠시 멈춘다 | 209개 테스트 ([결과](phase2-image-test-report.md)) |
-| 실제 공개 이미지 | [scripts/imagetest.sh](../scripts/imagetest.sh) | root, 실제 runc와 레지스트리 | 13개 ([결과](phase2-image-test-report.md)) |
+| 단위 테스트 | 각 패키지의 `*_test.go` | root 불필요. `runtime`은 가짜 runc와 가짜 reaper로, `image`와 `registry`는 가짜 레지스트리로 검증. 터미널은 실제 PTY를, `attach`는 실제 유닉스 소켓을 쓴다 | 하위 테스트 포함 321개 통과 |
+| E2E | [scripts/e2e.sh](../scripts/e2e.sh) | root, 실제 runc, 네트워크 | 119개 케이스 |
+| 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. 호스트의 gocker 컨테이너를 모두 지우고 containerd를 잠시 멈춘다 | 317개 테스트 ([결과](phase2-shim-test-report.md)) |
+| 실제 공개 이미지 | [scripts/imagetest.sh](../scripts/imagetest.sh) | root, 실제 runc와 레지스트리 | 13개 ([결과](phase2-shim-test-report.md)) |
 | CI | `.github/workflows/e2e.yml` | GitHub Actions, runc 버전 고정 | E2E 실행 |
 
 ## 9. Phase 3와의 경계
 
-Phase 3는 namespace, cgroup, rootfs, 네트워크를 직접 조합한다. 지금 구조에서 그 작업이 닿는 곳은 `runtime`이 `runc.RuncClient` 인터페이스로 호출하는 부분이다. 레코드, 상태 머신, 잠금, 롤백, 종료 코드 수거는 runc에 묶여 있지 않으므로 그대로 쓸 수 있을 것으로 본다. 이것은 구조에서 읽히는 예상이고 아직 검증하지 않았다.
+Phase 3는 namespace, cgroup, rootfs, 네트워크를 직접 조합한다. 지금 구조에서 그 작업이 닿는 곳은 `runtime`이 `runc.RuncClient` 인터페이스로 호출하는 부분이다. 레코드, 상태 머신, 잠금, 롤백, 종료 코드 수거, shim과 `attach`, 로그는 runc에 묶여 있지 않으므로 그대로 쓸 수 있을 것으로 본다. 이것은 구조에서 읽히는 예상이고 아직 검증하지 않았다.

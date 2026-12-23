@@ -1,7 +1,6 @@
 # Gocker Phase 2 상태 모델과 라이프사이클
 
-- 기준: `phase2_clean` 브랜치, 커밋 `e8bf747` (2026-11-17)
-- 이후 변경: 백그라운드 컨테이너의 종료 기록은 `phase2_daemon` 브랜치 기준이다 (2026-12-22)
+- 기준: 버전 0.4.0 (`phase2_daemon` 브랜치, 2026-12-23)
 - 관련 문서: [아키텍처](architecture.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md)
 
 ## 1. 상태

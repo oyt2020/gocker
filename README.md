@@ -31,7 +31,8 @@ Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 �
 | [상태 모델과 라이프사이클](docs/lifecycle.md) | 상태 전이, 저장된 상태와 관측한 상태, 종료 코드 |
 | [설계 결정 기록](docs/decisions.md) | 선택지가 갈린 지점과 고른 이유 |
 | [운영 정책](docs/policies.md) | 시그널, 실패 처리, 동시성, 에러 분류 규칙 |
-| [이미지 지원 테스트 보고서](docs/phase2-image-test-report.md) | 최신 결과. 모든 명령어와 플래그(209개), 실제 공개 이미지(13개) |
+| [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md) | 최신 결과. 모든 명령어와 플래그(317개), 실제 공개 이미지(13개), 장애 상황과 비용 |
+| [이미지 지원 테스트 보고서](docs/phase2-image-test-report.md) | shim을 만들기 전의 결과 (209개) |
 | [Phase 2 테스트 보고서](docs/phase2-test-report.md) | 이미지 지원 이전의 결과와 실패 원인 분석 (192개) |
 
 ## 환경
@@ -40,7 +41,7 @@ Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 �
 |---|---|
 | OS | Ubuntu 24.04 (Linux 전용) |
 | Go | 1.26.6 |
-| runc | 필수. `create`, `start`, `run`, `stop`, `ps`, `rm`이 사용한다 |
+| runc | 필수. `create`, `start`, `run`, `stop`, `ps`, `attach`, `rm`이 사용한다 |
 | containerd | `exec`, `version`을 쓸 때만 필요하다 |
 | 네트워크 | 이미지를 내려받을 때 필요하다(`pull`, 로컬에 없는 이미지의 `create`와 `run`). HTTPS로 레지스트리에 접속한다 |
 | 권한 | root. runc 실행과 `/var/lib/gocker` 접근에 필요하다 |
@@ -804,7 +805,7 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 | 디스크 | 컨테이너마다 이미지의 파일을 복사한다. 큰 이미지는 생성에 시간이 걸린다 |
 | `-ti`, `-aq` 같은 묶은 플래그 | 지원하지 않는다 |
 | 이미지와 rootfs 아카이브 | 신뢰할 수 있는 것만 써야 한다. 컨테이너 프로세스가 root로 실행되고 user namespace와 seccomp가 없다 |
-| `exec` | containerd 컨테이너만 대상이다 |
+| `exec` | containerd 컨테이너만 대상이다. `exec -i`는 입력이 끝나도 끝나지 않는다 |
 | 환경 변수(`-e`) | `config.json`에 평문으로 저장된다. 파일은 root만 읽을 수 있지만, 비밀번호를 넘길 때는 주의해야 한다 |
 | `pull` | 공개 이미지만 받을 수 있다. 로그인이 필요한 이미지, HTTP나 자체 서명 인증서를 쓰는 레지스트리는 지원하지 않는다 |
 
@@ -816,13 +817,13 @@ gocker 버전을 먼저 출력한 뒤, containerd 클라이언트의 `Version(ct
 go test ./...
 ```
 
-E2E 테스트는 root 권한과 runc, 네트워크, `assets/alpine-minirootfs.tar.gz`가 필요하다. 먼저 빌드한 뒤 실행한다.
+E2E 테스트는 root 권한과 runc, `script(1)`, 네트워크, `assets/alpine-minirootfs.tar.gz`가 필요하다. 먼저 빌드한 뒤 실행한다.
 
 ```bash
 sudo bash scripts/e2e.sh
 ```
 
-모든 명령어와 플래그를 확인하는 전체 테스트는 containerd, `jq`, `script(1)`도 필요하다. **호스트의 gocker 컨테이너를 모두 지우고 테스트 도중 containerd를 잠시 멈추므로** 테스트 전용 호스트에서 실행한다. 결과는 [이미지 지원 테스트 보고서](docs/phase2-image-test-report.md)에 있다.
+모든 명령어와 플래그를 확인하는 전체 테스트는 containerd와 `jq`도 필요하다. **호스트의 gocker 컨테이너를 모두 지우고 테스트 도중 containerd를 잠시 멈추므로** 테스트 전용 호스트에서 실행한다. 6분쯤 걸린다. 결과는 [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md)에 있다.
 
 ```bash
 sudo bash scripts/fulltest.sh
