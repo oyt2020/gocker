@@ -30,7 +30,7 @@ func (m ptyMaster) Resize(size TerminalSize) error {
 }
 
 // feedTerminal : 사용자의 키 입력과 터미널 크기를 컨테이너의 가상 터미널로 보내기 시작한다.
-// input과 sizes는 없으면 nil이다.
+// terminal은 이 프로세스가 쥔 PTY이거나(포그라운드 run) shim에 붙은 연결이다(attach). input과 sizes는 없으면 nil이다.
 //
 // sizes에 이미 들어 있는 크기는 반환하기 전에 맞춘다. 그래서 컨테이너를 시작하기 전에 부르면 프로그램이 처음부터 맞는 크기를 본다.
 func feedTerminal(terminal attach.Terminal, input io.Reader, sizes <-chan TerminalSize) {

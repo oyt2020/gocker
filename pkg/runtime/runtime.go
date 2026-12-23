@@ -53,6 +53,7 @@ type ContainerRuntime interface {
 	List(ctx context.Context, all bool) ([]*ContainerMetadata, error)
 	Get(ctx context.Context, ref string) (*ContainerMetadata, error)
 	Logs(ctx context.Context, ref string, opts LogOptions) error
+	Attach(ctx context.Context, ref string, opts AttachOptions) (AttachResult, error)
 	// Shim : 백그라운드 컨테이너를 맡는 shim 프로세스의 본체 (shim.go). 사용자가 부르는 기능이 아니다.
 	Shim(ctx context.Context, id string, ready func(error) error) error
 }

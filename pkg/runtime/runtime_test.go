@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/oyt2020/gocker/pkg/attach"
 	"github.com/oyt2020/gocker/pkg/bundle"
 	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/oci"
@@ -404,7 +405,12 @@ type fakeLauncher struct {
 
 func (f *fakeLauncher) Launch(ctx context.Context, id, logPath string) error {
 	if f.alive == nil {
-		_, proc, err := f.rt.shimCreate(ctx, id)
+		users, err := attach.Listen(f.rt.bundleMgr.Layout().AttachSocketPath(id))
+		if err != nil {
+			return err
+		}
+		defer users.Close()
+		_, proc, err := f.rt.shimCreate(ctx, id, users)
 		for _, output := range proc.outputs {
 			_ = output.src.Close() // 프로세스가 죽으면 커널이 닫는다
 		}
@@ -431,9 +437,24 @@ type testEnv struct {
 	layout     *bundle.Layout
 }
 
+// newLayout : 임시 디렉터리에 두는 저장소. 유닉스 소켓의 경로는 107바이트까지라 테스트 이름이 들어가는 t.TempDir은 너무 길 수 있다.
+func newLayout(t *testing.T) *bundle.Layout {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "gocker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return bundle.NewLayout(dir)
+}
+
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	layout := bundle.NewLayout(t.TempDir())
+	layout := newLayout(t)
 	bm := bundle.NewBundleManager(layout)
 	st := store.NewFileStore(layout.StateDir())
 	fr := newFakeRunc()
@@ -1818,7 +1839,7 @@ exit 9
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	bm := bundle.NewBundleManager(bundle.NewLayout(t.TempDir()))
+	bm := bundle.NewBundleManager(newLayout(t))
 	rc := runc.NewRuncClient(filepath.Join(dir, "runc"))
 	st := store.NewFileStore(bm.Layout().StateDir())
 	shims := &fakeLauncher{

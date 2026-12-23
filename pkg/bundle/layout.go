@@ -37,6 +37,9 @@ const (
 
 	// ShimLockFileName : shim이 살아 있는 동안 잡고 있는 잠금 파일 (shim 패키지 참고)
 	ShimLockFileName = "shim.lock"
+
+	// AttachSocketFileName : `gocker attach`가 접속하는 shim의 유닉스 소켓 (attach 패키지 참고)
+	AttachSocketFileName = "attach.sock"
 )
 
 // Layout : 컨테이너 파일 및 디렉터리 경로 관리
@@ -105,4 +108,9 @@ func (l *Layout) ShimLogPath(id string) string {
 // ShimLockPath : /var/lib/gocker/containers/<container-id>/shim.lock 반환
 func (l *Layout) ShimLockPath(id string) string {
 	return filepath.Join(l.BundleDir(id), ShimLockFileName)
+}
+
+// AttachSocketPath : /var/lib/gocker/containers/<container-id>/attach.sock 반환
+func (l *Layout) AttachSocketPath(id string) string {
+	return filepath.Join(l.BundleDir(id), AttachSocketFileName)
 }

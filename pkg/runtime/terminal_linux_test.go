@@ -3,14 +3,19 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/util/ptytest"
 )
 
@@ -119,4 +124,227 @@ func TestRun_TerminalFollowsUserTerminal(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not return after the container ended")
 	}
+}
+
+// attached : 붙어 있는 사용자 한 명
+type attached struct {
+	stdout, stderr screen
+	keyboard       *io.PipeWriter
+	sizes          chan TerminalSize
+	leave          context.CancelFunc
+	result         chan AttachResult
+	err            error // result를 받은 뒤에 읽는다
+}
+
+func (e *testEnv) attach(t *testing.T, id string) *attached {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stdin, keyboard := io.Pipe()
+	a := &attached{keyboard: keyboard, sizes: make(chan TerminalSize, 1), leave: cancel, result: make(chan AttachResult, 1)}
+	a.sizes <- TerminalSize{Cols: 100, Rows: 30}
+	t.Cleanup(func() { cancel(); _ = keyboard.Close() })
+	go func() {
+		var result AttachResult
+		result, a.err = e.rt.Attach(ctx, id, AttachOptions{
+			Stdin: stdin, TerminalSizes: a.sizes, Stdout: &a.stdout, Stderr: &a.stderr,
+		})
+		a.result <- result
+	}()
+	return a
+}
+
+func (a *attached) wait(t *testing.T) AttachResult {
+	t.Helper()
+	select {
+	case result := <-a.result:
+		if a.err != nil {
+			t.Fatalf("attach: %v", a.err)
+		}
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("attach did not return")
+		return AttachResult{}
+	}
+}
+
+// 가상 터미널이 있는 컨테이너에 붙으면 입력과 크기가 전달되고 출력이 보인다. 빠져나와도 컨테이너는 계속 실행되고 다시 붙을 수 있다.
+func TestAttach_Terminal(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	slave := e.useRealPTY(t)
+	e.runc.holdOutput = true
+	id := e.runDetached(t, CreateOptions{Terminal: true})
+
+	first := e.attach(t, id)
+	_, _ = first.keyboard.Write([]byte("typed\n"))
+	if line := readLine(t, slave()); line != "typed\n" {
+		t.Errorf("the container read %q", line)
+	}
+	if size := sizeOf(t, slave()); size != (TerminalSize{Cols: 100, Rows: 30}) { // 크기는 입력보다 먼저 보낸다
+		t.Errorf("size = %v", size)
+	}
+	first.sizes <- TerminalSize{Cols: 120, Rows: 40}
+	waitFor(t, "the new size", func() bool { return sizeOf(t, slave()) == TerminalSize{Cols: 120, Rows: 40} })
+	waitFor(t, "the echo", func() bool { return first.stdout.String() == "typed\r\n" })
+
+	first.leave()
+	if result := first.wait(t); !result.Detached {
+		t.Errorf("result = %+v, want detached", result)
+	}
+	e.assertStored(t, id, StateRunning)
+	assertEvents(t, e) // 컨테이너에 신호를 보내지 않는다
+
+	second := e.attach(t, id)
+	waitFor(t, "the second user", func() bool { return sizeOf(t, slave()) == TerminalSize{Cols: 100, Rows: 30} })
+	_ = e.runc.write(logs.Stdout, "bye\n")
+	e.runc.closeOutput()
+	e.shimReaper.release(6)
+	if result := second.wait(t); result != (AttachResult{ExitCode: 6}) {
+		t.Errorf("result = %+v, want exit code 6", result)
+	}
+	if got := second.stdout.String(); got != "bye\r\n" {
+		t.Errorf("the second user saw %q", got)
+	}
+	if out, _ := e.readLogs(t, id); out != "typed\r\nbye\r\n" { // 붙은 사람이 있어도 로그는 그대로 남는다
+		t.Errorf("logs = %q", out)
+	}
+}
+
+// 가상 터미널이 없는 컨테이너에서는 출력만 출처별로 보인다. 입력은 읽지도 않는다.
+func TestAttach_WithoutTerminal(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.holdOutput = true
+	id := e.runDetached(t)
+	_ = e.runc.write(logs.Stdout, "before attach\n")
+	waitFor(t, "the log", func() bool { out, _ := e.readLogs(t, id); return out != "" })
+
+	a := e.attach(t, id)
+	go func() {
+		if _, err := a.keyboard.Write([]byte("ignored\n")); err == nil { // 아무도 읽지 않으면 테스트가 끝나며 닫힐 때까지 반환하지 않는다
+			t.Error("the input must not be read")
+		}
+	}()
+	waitFor(t, "the output", func() bool {
+		_ = e.runc.write(logs.Stdout, "out\n")
+		return a.stdout.String() != ""
+	})
+	_ = e.runc.write(logs.Stderr, "err\n")
+	e.runc.closeOutput()
+	e.shimReaper.release(0)
+	if result := a.wait(t); result != (AttachResult{}) {
+		t.Errorf("result = %+v, want exit code 0", result)
+	}
+	if out, errOut := a.stdout.String(), a.stderr.String(); strings.Contains(out, "before") || errOut != "err\n" {
+		t.Errorf("stdout = %q, stderr = %q", out, errOut)
+	}
+}
+
+// attach가 반환했을 때는 shim이 할 일을 모두 마쳤다: 종료 코드가 기록되어 있고, --rm이면 컨테이너가 지워져 있다
+func TestAttach_ReturnsAfterShimFinishes(t *testing.T) {
+	for name, autoRemove := range map[string]bool{"keep": false, "auto remove": true} {
+		t.Run(name, func(t *testing.T) {
+			e := liveShimEnv(t, nil)
+			e.runc.holdOutput = true
+			id := e.runDetached(t, CreateOptions{AutoRemove: autoRemove})
+			a := e.attach(t, id)
+			waitFor(t, "the output", func() bool { _ = e.runc.write(logs.Stdout, "x"); return a.stdout.String() != "" })
+			e.runc.closeOutput()
+			e.shimReaper.release(9)
+			if result := a.wait(t); result.ExitCode != 9 {
+				t.Errorf("result = %+v, want exit code 9", result)
+			}
+			if autoRemove {
+				e.assertNoTrace(t, id)
+			} else {
+				e.assertExitCode(t, id, 9)
+			}
+		})
+	}
+}
+
+// 반환한 뒤에는 출력을 쓰지 않는다. 호출자는 곧바로 터미널을 되돌리고 자기 메시지를 출력한다.
+func TestAttach_WaitsForOutputInProgress(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.holdOutput = true
+	id := e.runDetached(t)
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	var written atomic.Bool
+	slow := writerFunc(func(p []byte) (int, error) {
+		leave() // 쓰는 도중에 분리 키를 누른다
+		time.Sleep(100 * time.Millisecond)
+		written.Store(true)
+		return len(p), nil
+	})
+	time.AfterFunc(50*time.Millisecond, func() { _ = e.runc.write(logs.Stdout, "output") })
+	if result, err := e.rt.Attach(ctx, id, AttachOptions{Stdout: slow, Stderr: slow}); err != nil || !result.Detached {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	if !written.Load() {
+		t.Fatal("attach returned while the output was being written")
+	}
+}
+
+// 출력을 받던 쪽이 먼저 끝나면(`| head`) 빠져나온 것으로 본다
+func TestAttach_ReaderGone(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	e.runc.holdOutput = true
+	id := e.runDetached(t)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+				_ = e.runc.write(logs.Stdout, "x")
+			}
+		}
+	}()
+	gone := writerFunc(func([]byte) (int, error) { return 0, syscall.EPIPE })
+	result, err := e.rt.Attach(context.Background(), id, AttachOptions{Stdout: gone, Stderr: gone})
+	if err != nil || !result.Detached {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	e.assertStored(t, id, StateRunning)
+}
+
+func TestAttach_Refused(t *testing.T) {
+	ctx := context.Background()
+	t.Run("not started", func(t *testing.T) {
+		e := liveShimEnv(t, nil)
+		meta, err := e.rt.Create(ctx, CreateOptions{Terminal: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.rt.Attach(ctx, meta.ID, AttachOptions{}); !errors.Is(err, ErrNotRunning) {
+			t.Fatalf("err = %v, want ErrNotRunning", err)
+		}
+	})
+	t.Run("ended", func(t *testing.T) {
+		e := newTestEnv(t)
+		id := e.runDetached(t)
+		if _, err := e.rt.Attach(ctx, id, AttachOptions{}); !errors.Is(err, ErrNotRunning) {
+			t.Fatalf("err = %v, want ErrNotRunning", err)
+		}
+	})
+	t.Run("no shim", func(t *testing.T) { // 포그라운드 run이거나 shim이 죽었다
+		e := newTestEnv(t)
+		e.runc.keepRunning = true
+		id := e.runDetached(t)
+		if _, err := e.rt.Attach(ctx, id, AttachOptions{}); !errors.Is(err, ErrNotAttachable) {
+			t.Fatalf("err = %v, want ErrNotAttachable", err)
+		}
+	})
+}
+
+// 붙을 소켓을 만들 수 없으면 컨테이너를 만들지 않는다
+func TestShim_AttachSocketFailureFailsCreate(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const id = "abcdef012345"
+	blocked := unpackFunc(func(string) error { return os.Mkdir(e.layout.AttachSocketPath(id), 0755) })
+	if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id, RootFS: blocked}); !errors.Is(err, unix.EADDRINUSE) {
+		t.Fatalf("create error = %v, want the reason the socket cannot be made", err)
+	}
+	e.assertNoTrace(t, id)
 }

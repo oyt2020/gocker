@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/oyt2020/gocker/pkg/attach"
 	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/shim"
 	"github.com/oyt2020/gocker/pkg/store"
@@ -23,7 +24,8 @@ const (
 // Shim : 백그라운드 컨테이너 id를 맡는 shim 프로세스의 본체 (`gocker shim <id>`).
 //
 // 포그라운드 run이 gocker 안에서 하는 일을 별도 프로세스에서 한다: subreaper가 되어 `runc create`를 실행하고, 컨테이너의 부모로 남아
-// 출력을 container.log에 기록한다. 컨테이너가 끝나면 종료 코드를 레코드에 남기고, --rm으로 만들었으면 컨테이너를 지운다.
+// 출력을 container.log에 기록한다. `gocker attach`로 붙은 사람들과 컨테이너 사이의 입출력도 중계한다.
+// 컨테이너가 끝나면 종료 코드를 레코드에 남기고, --rm으로 만들었으면 컨테이너를 지운다.
 // 컨테이너를 시작하고 중지하는 것은 여전히 각 gocker 명령이 한다.
 //
 // ready는 컨테이너를 만든 결과를 자신을 띄운 gocker에 알린다. 그때까지 그 gocker가 컨테이너 잠금을 쥐고 기다리므로,
@@ -33,10 +35,15 @@ const (
 func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) error) error {
 	var meta *ContainerMetadata
 	var proc containerProcess
+	var users *attach.Server // 붙어 있는 사람들
 	release, err := shim.Hold(r.bundleMgr.Layout().ShimLockPath(id))
 	if err == nil {
 		defer release()
-		meta, proc, err = r.shimCreate(ctx, id)
+		users, err = attach.Listen(r.bundleMgr.Layout().AttachSocketPath(id))
+	}
+	if err == nil {
+		defer users.Close()
+		meta, proc, err = r.shimCreate(ctx, id, users)
 		defer func() { _ = proc.closeOutput() }() // 도중에 그만두는 경로를 위한 것이다. 보통은 아래에서 닫는다.
 	}
 	if readyErr := ready(err); readyErr != nil && err == nil {
@@ -58,11 +65,13 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	if meta.AutoRemove {
 		err = errors.Join(err, r.autoRemove(id))
 	}
+	// 할 일을 모두 마친 뒤에 알린다. 그래서 attach가 끝났을 때는 종료 코드가 기록되어 있고, --rm이면 컨테이너가 지워져 있다.
+	users.Finish(exit.code)
 	return err
 }
 
-// shimCreate : 컨테이너의 부모가 되어 `runc create`를 실행하고, 출력을 container.log에 기록하기 시작한다
-func (r *runcRuntime) shimCreate(ctx context.Context, id string) (meta *ContainerMetadata, proc containerProcess, err error) {
+// shimCreate : 컨테이너의 부모가 되어 `runc create`를 실행하고, 출력을 container.log에 기록하면서 users의 접속을 받기 시작한다
+func (r *runcRuntime) shimCreate(ctx context.Context, id string, users *attach.Server) (meta *ContainerMetadata, proc containerProcess, err error) {
 	if meta, err = r.store.Get(id); err != nil {
 		return nil, proc, fmt.Errorf("get metadata: %w", err)
 	}
@@ -78,9 +87,12 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string) (meta *Containe
 	log := logs.NewWriter(file)
 	proc, err = r.runcCreate(ctx, id, processIO{
 		terminal: meta.Terminal,
-		stdout:   log.Stream(logs.Stdout),
-		stderr:   log.Stream(logs.Stderr),
+		stdout:   users.Stdout(log.Stream(logs.Stdout)),
+		stderr:   users.Stderr(log.Stream(logs.Stderr)),
 	})
+	if err == nil {
+		users.Serve(proc.terminal)
+	}
 	return meta, proc, err
 }
 

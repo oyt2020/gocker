@@ -23,7 +23,7 @@ type RunOptions struct {
 	Detach bool
 
 	// 아래는 포그라운드 실행에서만 쓴다. detach된 컨테이너는 gocker보다 오래 살기 때문에 gocker의 입출력에 연결하지 않는다.
-	// 그 입출력은 shim이 맡는다.
+	// 그 입출력은 shim이 맡고, 나중에 Attach로 붙을 수 있다.
 
 	// Stdin 컨테이너에 전달할 입력 (nil이면 전달하지 않고, 컨테이너의 stdin은 /dev/null이 된다)
 	//   - terminal 모드   : PTY master로 복사한다

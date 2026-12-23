@@ -1,9 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -13,6 +18,103 @@ import (
 	"github.com/oyt2020/gocker/pkg/runtime"
 	"github.com/oyt2020/gocker/pkg/util/ptytest"
 )
+
+// chunkReader : 터미널처럼 한 번에 한 덩어리씩 돌려준다
+type chunkReader []string
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(*r) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, (*r)[0])
+	*r = (*r)[1:]
+	return n, nil
+}
+
+func TestDetachReader(t *testing.T) {
+	for name, tt := range map[string]struct {
+		input    chunkReader
+		want     string
+		detached bool
+	}{
+		"no detach keys":                 {chunkReader{"ls\n", "\x03"}, "ls\n\x03", false},
+		"detach keys":                    {chunkReader{"\x10\x11"}, "", true},
+		"detach keys one by one":         {chunkReader{"\x10", "\x11"}, "", true},
+		"input before is delivered":      {chunkReader{"exit\n\x10\x11"}, "exit\n", true},
+		"input after is dropped":         {chunkReader{"\x10\x11rm -rf\n", "more"}, "", true},
+		"ctrl-p and another key":         {chunkReader{"\x10", "x\x10y"}, "\x10x\x10y", false},
+		"ctrl-p twice, then ctrl-q":      {chunkReader{"\x10\x10", "\x11"}, "\x10", true},
+		"ctrl-q alone":                   {chunkReader{"\x11"}, "\x11", false},
+		"ctrl-p at the end of the input": {chunkReader{"a\x10"}, "a\x10", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var detached atomic.Bool
+			got, err := io.ReadAll(newDetachReader(&tt.input, func() { detached.Store(true) }))
+			if string(got) != tt.want || err != nil {
+				t.Errorf("read %q, %v, want %q", got, err, tt.want)
+			}
+			if detached.Load() != tt.detached {
+				t.Errorf("detached = %v, want %v", detached.Load(), tt.detached)
+			}
+		})
+	}
+}
+
+// 분리 키 앞의 입력을 넘기기 전에 분리하면, 붙여넣은 명령이 컨테이너에 도착하지 못한다
+func TestDetachReader_DetachesAfterInputIsTaken(t *testing.T) {
+	var detached atomic.Bool
+	r := newDetachReader(&chunkReader{"exit\n\x10\x11"}, func() { detached.Store(true) })
+	buf := make([]byte, 100)
+	if n, err := r.Read(buf); string(buf[:n]) != "exit\n" || err != nil {
+		t.Fatalf("read %q, %v", buf[:n], err)
+	}
+	if detached.Load() {
+		t.Fatal("detached before the input could be sent")
+	}
+	if n, err := r.Read(buf); n != 0 || err != io.EOF || !detached.Load() {
+		t.Fatalf("read = %d, %v, detached = %v", n, err, detached.Load())
+	}
+}
+
+// 컨테이너가 입력을 읽지 않아 보내는 쪽이 막혀 있어도 분리할 수 있다
+func TestDetachReader_DetachesWhileSendingIsBlocked(t *testing.T) {
+	pasted := strings.NewReader(strings.Repeat("x", 2<<20) + "\x10\x11")
+	detached := make(chan struct{})
+	newDetachReader(pasted, func() { close(detached) }) // 아무도 읽지 않는다
+	select {
+	case <-detached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the detach keys were not noticed")
+	}
+}
+
+// countingReader : 지금까지 읽어 간 양을 센다
+type countingReader struct {
+	io.Reader
+	taken atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.taken.Add(int64(n))
+	return n, err
+}
+
+// 큰 파일을 입력으로 주어도 메모리에 모두 쌓지 않고, 잃어버리지도 않는다
+func TestDetachReader_LimitsPendingInput(t *testing.T) {
+	want := bytes.Repeat([]byte("0123456789abcdef"), 2*maxPendingInput/16)
+	input := &countingReader{Reader: bytes.NewReader(want)}
+	r := newDetachReader(input, func() {})
+	for before := int64(-1); before != input.taken.Load(); time.Sleep(50 * time.Millisecond) { // 더 읽지 않을 때까지
+		before = input.taken.Load()
+	}
+	if taken := input.taken.Load(); taken > maxPendingInput+16*1024 {
+		t.Fatalf("read %d bytes ahead", taken)
+	}
+	if got, err := io.ReadAll(r); !bytes.Equal(got, want) || err != nil {
+		t.Fatalf("read %d of %d bytes, %v", len(got), len(want), err)
+	}
+}
 
 // userTerminal : 표준 입력을 실제 터미널로 바꾼다. 크기를 바꾸는 함수를 함께 돌려준다.
 // 표준 출력은 터미널이 아니게 한다. 개발자가 터미널에서 go test를 실행하면 그 창의 크기를 따라가게 되기 때문이다.
@@ -89,9 +191,22 @@ func TestTerminalSizes(t *testing.T) {
 	}
 }
 
-// 컨테이너가 실행되는 동안 사용자의 터미널은 raw 모드이고 크기가 전달된다. 어떻게 끝나든 원래대로 돌아온다.
+const (
+	ttyBox   = "aaaaaaaaaaaa"
+	plainBox = "bbbbbbbbbbbb"
+)
+
+func attachable() *mockRuntime {
+	return &mockRuntime{containers: []*runtime.ContainerMetadata{
+		{ID: ttyBox, State: runtime.StateRunning, Terminal: true},
+		{ID: plainBox, State: runtime.StateRunning},
+	}}
+}
+
+// 붙어 있는 동안 사용자의 터미널은 raw 모드이고 크기가 전달된다. 어떻게 끝나든 원래대로 돌아온다.
 func TestTerminalModeIsRestored(t *testing.T) {
 	for name, args := range map[string][]string{
+		"attach": {"attach", ttyBox},
 		"run -t": {"run", "-t", "alpine", "sh"},
 	} {
 		for how, result := range map[string]error{"ended": nil, "failed": errors.New("boom")} {
@@ -101,7 +216,7 @@ func TestTerminalModeIsRestored(t *testing.T) {
 				before := modeOf(t, tty)
 
 				called := false
-				rt := &mockRuntime{}
+				rt := attachable()
 				rt.connected = func(_ context.Context, sizes <-chan runtime.TerminalSize) error {
 					called = true
 					if modeOf(t, tty).Lflag&unix.ICANON != 0 {
@@ -126,8 +241,8 @@ func TestTerminalModeIsRestored(t *testing.T) {
 
 // 출력을 받던 쪽이 먼저 끝나면(`| head`) SIGPIPE로 죽지 않고 취소된다. 그래야 컨테이너와 터미널을 정리할 수 있다.
 func TestBrokenPipeCancels(t *testing.T) {
-	for _, args := range [][]string{{"run", "-t", "alpine", "sh"}} {
-		rt := &mockRuntime{}
+	for _, args := range [][]string{{"attach", ttyBox}, {"attach", plainBox}, {"run", "-t", "alpine", "sh"}} {
+		rt := attachable()
 		rt.connected = func(ctx context.Context, _ <-chan runtime.TerminalSize) error {
 			_ = syscall.Kill(os.Getpid(), syscall.SIGPIPE)
 			select {
@@ -139,6 +254,44 @@ func TestBrokenPipeCancels(t *testing.T) {
 		}
 		if err := NewDispatcher(rt, localImages(), nil).Execute(context.Background(), args); err != nil {
 			t.Errorf("%v: %v", args, err)
+		}
+	}
+}
+
+func TestDispatcher_Attach(t *testing.T) {
+	ctx := context.Background()
+	rt := attachable()
+	d := NewDispatcher(rt, localImages(), nil)
+	for _, id := range []string{ttyBox, plainBox} {
+		if err := d.Execute(ctx, []string{"attach", id}); err != nil {
+			t.Errorf("attach %s: %v", id, err)
+		}
+		opts := rt.attachOpts[id]
+		if opts.Stdout != os.Stdout || opts.Stderr != os.Stderr {
+			t.Errorf("%s: the output must go to the user", id)
+		}
+		if (opts.Stdin != nil) != (id == ttyBox) { // 터미널이 없으면 입력을 받지 않으므로 사용자의 입력을 가로채지 않는다
+			t.Errorf("%s: stdin = %v", id, opts.Stdin)
+		}
+	}
+
+	rt.attachOpts = nil
+	for _, args := range [][]string{{"attach"}, {"attach", ttyBox, plainBox}, {"attach", "no-such-box"}} {
+		if err := d.Execute(ctx, args); err == nil || rt.attachOpts != nil {
+			t.Errorf("%v must be rejected before attaching, err=%v", args, err)
+		}
+	}
+
+	// 붙지 못한 이유를 알려 준다
+	for reason, want := range map[error]string{
+		runtime.ErrNotRunning:    "실행 중이 아닙니다",
+		runtime.ErrNotAttachable: "포그라운드",
+		runtime.ErrDisconnected:  "끊겼습니다",
+		errors.New("boom"):       "boom",
+	} {
+		rt.connected = func(context.Context, <-chan runtime.TerminalSize) error { return fmt.Errorf("container: %w", reason) }
+		if err := d.Execute(ctx, []string{"attach", plainBox}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%v: message = %v, want %q", reason, err, want)
 		}
 	}
 }

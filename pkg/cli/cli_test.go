@@ -22,7 +22,8 @@ type mockRuntime struct {
 	runOpts     []runtime.RunOptions
 	logOpts     map[string]runtime.LogOptions // 대상 → 옵션
 	logsErr     error
-	// connected Run이 불렸을 때, 즉 사용자의 터미널이 컨테이너에 연결된 동안 실행한다. 반환한 에러가 그대로 결과가 된다.
+	attachOpts  map[string]runtime.AttachOptions // 대상 → 옵션
+	// connected Run과 Attach가 불렸을 때, 즉 사용자의 터미널이 컨테이너에 연결된 동안 실행한다. 반환한 에러가 그대로 결과가 된다.
 	connected  func(ctx context.Context, sizes <-chan runtime.TerminalSize) error
 	containers []*runtime.ContainerMetadata
 	startErr   error
@@ -64,6 +65,14 @@ func (m *mockRuntime) Start(ctx context.Context, id string) error {
 func (m *mockRuntime) Run(ctx context.Context, opts runtime.RunOptions) (runtime.RunResult, error) {
 	m.runOpts = append(m.runOpts, opts)
 	return runtime.RunResult{ID: "c0ffee000001"}, m.connect(ctx, opts.TerminalSizes)
+}
+
+func (m *mockRuntime) Attach(ctx context.Context, ref string, opts runtime.AttachOptions) (runtime.AttachResult, error) {
+	if m.attachOpts == nil {
+		m.attachOpts = make(map[string]runtime.AttachOptions)
+	}
+	m.attachOpts[ref] = opts
+	return runtime.AttachResult{}, m.connect(ctx, opts.TerminalSizes)
 }
 
 func (m *mockRuntime) connect(ctx context.Context, sizes <-chan runtime.TerminalSize) error {
@@ -423,7 +432,7 @@ func TestDispatcher_ContainerdSupplierLazy(t *testing.T) {
 // -h는 요청한 도움말을 출력한 것이므로 실패가 아니다. 잘못된 플래그는 여전히 실패다.
 func TestDispatcher_HelpIsNotAnError(t *testing.T) {
 	d := NewDispatcher(&mockRuntime{}, &mockImages{}, nil)
-	for _, cmd := range []string{"create", "start", "run", "stop", "ps", "logs", "rm", "pull", "images", "rmi", "exec"} {
+	for _, cmd := range []string{"create", "start", "run", "stop", "ps", "logs", "attach", "rm", "pull", "images", "rmi", "exec"} {
 		out := captureStdout(t, func() {
 			if err := d.Execute(context.Background(), []string{cmd, "-h"}); err != nil {
 				t.Errorf("%s -h: %v", cmd, err)
