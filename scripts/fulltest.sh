@@ -573,6 +573,7 @@ t B25 $S "없는 컨테이너, 인자가 없거나 둘이면 실패"       0 '' 
 t B26 $S "attach -h"                                      0 'Usage: gocker attach' '$G attach -h'
 t B27 $S "소켓에는 root만 접속할 수 있음"                 0 '' 'id=$($G run -d alpine sleep 300) && eq "$(stat -c "%a %U" $ROOT/containers/$id/attach.sock)" "600 root"'
 t B28 $S "출력을 받지 않는 사람이 있어도 stop이 성공하고 종료 코드가 기록됨" 0 '' 'id=$($G run -d alpine sh -c "trap \"seq 1 100000; exit 43\" TERM; while :; do sleep 0.05; done") && { $G attach $id >/dev/null 2>&1 & p=$!; sleep 0.5; kill -STOP $p; $G stop $id; rc=$?; kill -KILL $p; eq $rc 0; } && eq "$(ec $id)" 43 && $G logs $id | tail -n 1 | grep -qx 100000'
+t B30 $S "붙지 못하면 미리 쳐 둔 다음 명령을 가져가지 않음" 0 'next-42$' 'id=$($G create -t alpine sh) && printf "%s\n" "$G attach $id" "echo next-\$((40+2))" exit | timeout 10 script -qec "bash --norc --noediting" /dev/null | tr -d "\r"'
 clean
 t B29 $S "남은 shim 없음"                                 0 '' 'eq "$(nshim)" 0'
 

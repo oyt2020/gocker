@@ -73,7 +73,9 @@ const (
 // 넘기는 쪽(Read)이 막혀 있어도 입력은 따로 계속 읽는다. 입력을 읽지 않는 컨테이너에 긴 글을 붙여넣으면 더 보낼 수 없게 되는데,
 // 그 뒤에 누른 분리 키는 알아봐야 한다. raw 모드에서는 Ctrl+C로도 빠져나올 수 없기 때문이다.
 type detachReader struct {
+	input  io.Reader
 	detach func()
+	start  sync.Once
 
 	mu       sync.Mutex
 	changed  *sync.Cond // 아래 값이 바뀌었다
@@ -83,18 +85,17 @@ type detachReader struct {
 }
 
 func newDetachReader(input io.Reader, detach func()) *detachReader {
-	r := &detachReader{detach: detach}
+	r := &detachReader{input: input, detach: detach}
 	r.changed = sync.NewCond(&r.mu)
-	go r.scan(input)
 	return r
 }
 
 // scan : 입력을 읽으면서 분리 키를 찾는다.
 // Ctrl+P는 바로 넘기지 않고 다음 키를 본다. 분리하려는 것인지, 셸에서 이전 명령을 부르는 것인지 그때 알 수 있다.
-func (r *detachReader) scan(input io.Reader) {
+func (r *detachReader) scan() {
 	buf := make([]byte, 4096)
 	for held, ended := false, false; !ended; {
-		n, err := input.Read(buf)
+		n, err := r.input.Read(buf)
 
 		r.mu.Lock()
 		for len(r.pending) > maxPendingInput {
@@ -125,6 +126,9 @@ func (r *detachReader) scan(input io.Reader) {
 }
 
 func (r *detachReader) Read(p []byte) (int, error) {
+	// 처음 넘길 때부터 읽는다. 컨테이너에 붙지 못하면 여기까지 오지 않으므로, 사용자가 미리 쳐 둔 다음 명령을 가로채지 않는다.
+	r.start.Do(func() { go r.scan() })
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for len(r.pending) == 0 && !r.ended {

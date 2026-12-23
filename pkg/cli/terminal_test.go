@@ -80,7 +80,10 @@ func TestDetachReader_DetachesAfterInputIsTaken(t *testing.T) {
 func TestDetachReader_DetachesWhileSendingIsBlocked(t *testing.T) {
 	pasted := strings.NewReader(strings.Repeat("x", 2<<20) + "\x10\x11")
 	detached := make(chan struct{})
-	newDetachReader(pasted, func() { close(detached) }) // 아무도 읽지 않는다
+	r := newDetachReader(pasted, func() { close(detached) })
+	if _, err := r.Read(make([]byte, 1)); err != nil { // 하나를 보낸 뒤 막혀서 더 읽지 않는다
+		t.Fatal(err)
+	}
 	select {
 	case <-detached:
 	case <-time.After(5 * time.Second):
@@ -100,19 +103,36 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// 붙지 못하면 아무도 읽지 않는다. 그때 입력을 가져가면 사용자가 미리 쳐 둔 다음 명령이 사라진다.
+func TestDetachReader_LeavesInputUntilRead(t *testing.T) {
+	input := &countingReader{Reader: strings.NewReader("next command\n")}
+	r := newDetachReader(input, func() {})
+	time.Sleep(20 * time.Millisecond)
+	if taken := input.taken.Load(); taken != 0 {
+		t.Fatalf("%d bytes were taken before anyone asked", taken)
+	}
+	if got, err := io.ReadAll(r); string(got) != "next command\n" || err != nil {
+		t.Fatalf("read %q, %v", got, err)
+	}
+}
+
 // 큰 파일을 입력으로 주어도 메모리에 모두 쌓지 않고, 잃어버리지도 않는다
 func TestDetachReader_LimitsPendingInput(t *testing.T) {
 	want := bytes.Repeat([]byte("0123456789abcdef"), (maxPendingInput+1<<20)/16)
 	input := &countingReader{Reader: bytes.NewReader(want)}
 	r := newDetachReader(input, func() {})
+	first := make([]byte, 1)
+	if _, err := r.Read(first); err != nil {
+		t.Fatal(err)
+	}
 	for before := int64(-1); before != input.taken.Load(); time.Sleep(50 * time.Millisecond) { // 더 읽지 않을 때까지
 		before = input.taken.Load()
 	}
 	if taken := input.taken.Load(); taken > maxPendingInput+16*1024 {
 		t.Fatalf("read %d bytes ahead", taken)
 	}
-	if got, err := io.ReadAll(r); !bytes.Equal(got, want) || err != nil {
-		t.Fatalf("read %d of %d bytes, %v", len(got), len(want), err)
+	if rest, err := io.ReadAll(r); !bytes.Equal(append(first, rest...), want) || err != nil {
+		t.Fatalf("read %d of %d bytes, %v", 1+len(rest), len(want), err)
 	}
 }
 
