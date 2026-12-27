@@ -8,18 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/containerd/containerd/v2/client"
-	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
-	"github.com/containerd/platforms"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/term"
 )
 
@@ -171,158 +167,6 @@ func (c *Client) Exec(
 	return ExecResult{
 		ExitCode: code,
 	}, nil
-}
-
-// PullOptions 이미지 다운로드 옵션
-type PullOptions struct {
-	Namespace      string
-	TargetPlatform string
-	Snapshotter    string
-}
-
-// Pull 이미지 다운로드
-func (c *Client) Pull(
-	ctx context.Context,
-	ref string,
-	opts PullOptions,
-) error {
-	ctx = namespaces.WithNamespace(ctx, opts.Namespace)
-
-	// 이미지 다운로드 받을 때 추가할 옵션 모음
-	pullOpts := []client.RemoteOpt{
-		client.WithPullUnpack,
-		client.WithAllMetadata(),
-	}
-
-	if opts.TargetPlatform != "" {
-		p, err := platforms.Parse(opts.TargetPlatform)
-		if err != nil {
-			return fmt.Errorf("잘못된 플랫폼 형식 %q: %w", opts.TargetPlatform, err)
-		}
-		pullOpts = append(pullOpts, client.WithPlatformMatcher(platforms.Only(p)))
-	} else {
-		pullOpts = append(pullOpts, client.WithPlatformMatcher(platforms.Default()))
-	}
-
-	if opts.Snapshotter != "" {
-		pullOpts = append(pullOpts, client.WithPullSnapshotter(opts.Snapshotter))
-	}
-
-	_, err := c.client.Pull(ctx, ref, pullOpts...)
-	if err != nil {
-		return fmt.Errorf("이미지 다운로드 실패 %q: %w", ref, err)
-	}
-
-	return nil
-}
-
-// ImagesOptions 로컬 이미지 목록 조회 옵션
-type ImagesOptions struct {
-	Namespace   string
-	ImgName     string
-	ImgPlatform string
-}
-
-// ImageResult 이미지 조회 결과 정보
-type ImageResult struct {
-	Repository     string
-	ImageID        string
-	Size           string
-	PlatformStatus string
-}
-
-// Images 로컬에 다운로드된 이미지 목록 조회
-func (c *Client) Images(
-	ctx context.Context,
-	opts ImagesOptions,
-) ([]ImageResult, error) {
-	ctx = namespaces.WithNamespace(ctx, opts.Namespace)
-
-	imageList, err := c.client.ListImages(ctx)
-	if err != nil {
-		return []ImageResult{}, fmt.Errorf("이미지 목록 조회 실패 : %w", err)
-	}
-
-	var targetMatcher platforms.MatchComparer
-	var parsedPlatform ocispec.Platform
-
-	if opts.ImgPlatform != "" {
-		p, err := platforms.Parse(opts.ImgPlatform)
-		if err != nil {
-			return []ImageResult{}, fmt.Errorf("잘못된 플랫폼 형식 %q: %w", opts.ImgPlatform, err)
-		}
-		parsedPlatform = p
-		targetMatcher = platforms.Only(p)
-	}
-
-	hostPlatform := platforms.DefaultString()
-	cs := c.client.ContentStore()
-	var imgResults []ImageResult
-
-	for _, img := range imageList {
-		fullName := img.Name()
-
-		if opts.ImgName != "" {
-			if !strings.Contains(strings.ToLower(fullName), strings.ToLower(opts.ImgName)) {
-				continue
-			}
-		}
-		shortDigest := img.Target().Digest.Hex()
-		if len(shortDigest) > 12 {
-			shortDigest = shortDigest[:12]
-		}
-
-		meta := img.Metadata()
-		var sizeStr string
-		var platformStatus string
-
-		if targetMatcher != nil {
-			targetSize, err := meta.Size(ctx, cs, targetMatcher)
-			if err != nil || targetSize == 0 {
-				continue
-			}
-
-			sizeStr = FormatBytes(targetSize)
-			if platforms.Format(parsedPlatform) == hostPlatform {
-				platformStatus = fmt.Sprintf("[일치] (호스트 %s)", hostPlatform)
-			} else {
-				platformStatus = fmt.Sprintf("[불일치] (%s / 호스트 : %s)", opts.ImgPlatform, hostPlatform)
-			}
-		} else {
-			size, err := img.Size(ctx)
-			if err == nil {
-				sizeStr = FormatBytes(size)
-				platformStatus = fmt.Sprintf("[일치] (호스트 %s)", hostPlatform)
-			} else {
-				sizeStr = "N/A"
-				platformStatus = fmt.Sprintf("[불일치] 호스트(%s)와 다름", hostPlatform)
-
-				children, childErr := images.Children(ctx, cs, img.Target())
-				if childErr == nil {
-					for _, child := range children {
-						if child.Platform != nil {
-							if _, infoErr := cs.Info(ctx, child.Digest); infoErr == nil {
-								pMatcher := platforms.Only(*child.Platform)
-								if s, sErr := meta.Size(ctx, cs, pMatcher); sErr == nil && s > 0 {
-									sizeStr = FormatBytes(s)
-									platformStatus = fmt.Sprintf("[불일치] 다운로드: %s (호스트 : %s)", platforms.Format(*child.Platform), hostPlatform)
-									break
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		imgResults = append(imgResults, ImageResult{
-			Repository:     fullName,
-			ImageID:        shortDigest,
-			Size:           sizeStr,
-			PlatformStatus: platformStatus,
-		})
-	}
-
-	return imgResults, nil
 }
 
 // PsOptions 컨테이너 목록 조회 옵션
@@ -741,20 +585,6 @@ func (c *Client) startOne(ctx context.Context, container client.Container, task 
 	}
 
 	return int64(code), nil
-}
-
-// FormatBytes 바이트 크기를 사람이 읽기 쉬운 단위로 변환
-func FormatBytes(bytes int64) string {
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%d B", bytes)
-	}
-	div, exp := int64(unit), 0
-	for n := bytes / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.2f %ciB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
 func generateRandomID() string {

@@ -47,9 +47,27 @@ type ContainerMetadata struct {
 	Image      string         `json:"image"`
 	Command    []string       `json:"command"`
 	BundlePath string         `json:"bundlePath"`
+	Terminal   bool           `json:"terminal,omitempty"` // 가상 터미널(TTY)을 할당했는지
 	State      ContainerState `json:"state"`
 	Pid        int            `json:"pid"`
-	ExitCode   *int           `json:"exitCode,omitempty"`
+	StartedAt  time.Time      `json:"startedAt,omitzero"`
+	// FinishedAt / ExitCode 컨테이너의 종료를 직접 수거한 프로세스(포그라운드 run 또는 shim)가 함께 남긴다.
+	// 그 프로세스가 먼저 죽었거나 시작하지 않고 끝난 컨테이너면 STOPPED여도 비어 있다.
+	FinishedAt time.Time `json:"finishedAt,omitzero"`
+	ExitCode   *int      `json:"exitCode,omitempty"`
+	StopSignal string    `json:"stopSignal,omitempty"` // 이미지가 지정한 종료 신호. 비어 있으면 DefaultStopSignal
+	AutoRemove bool      `json:"autoRemove,omitempty"` // 끝나면 컨테이너를 맡은 프로세스가 삭제한다 (--rm)
+}
+
+// DefaultStopSignal 이미지가 지정하지 않았을 때 컨테이너를 중지하려고 먼저 보내는 신호
+const DefaultStopSignal = "SIGTERM"
+
+// TerminationSignal : 컨테이너를 중지할 때 먼저 보낼 신호 (이것으로 끝나지 않으면 SIGKILL을 보낸다)
+func (m *ContainerMetadata) TerminationSignal() string {
+	if m.StopSignal != "" {
+		return m.StopSignal
+	}
+	return DefaultStopSignal
 }
 
 // 상태 변경은 아래 두 메서드로만 일어난다.

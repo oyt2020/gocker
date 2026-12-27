@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -60,6 +61,31 @@ func TestAdopt_ReapsOrphanedGrandchild(t *testing.T) {
 	code, err := waitWithTimeout(t, pid)
 	if err != nil || code != 9 {
 		t.Fatalf("Wait(orphan) = %d, %v; want 9", code, err)
+	}
+}
+
+func TestSignal_ReachesChild(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	pid := cmd.Process.Pid
+	if err := New().Signal(pid, syscall.SIGTERM); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	code, err := waitWithTimeout(t, pid)
+	if err != nil || code != 128+15 {
+		t.Fatalf("Wait = %d, %v; want 143", code, err)
+	}
+	// 이미 끝난 프로세스에 보내는 것은 실패가 아니다
+	if err := New().Signal(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("signal after exit: %v", err)
+	}
+	// 0이나 음수가 들어가면 프로세스 그룹 전체에 신호가 간다
+	for _, bad := range []int{0, -1} {
+		if err := New().Signal(bad, syscall.Signal(0)); err == nil {
+			t.Fatalf("Signal(%d) must be rejected", bad)
+		}
 	}
 }
 

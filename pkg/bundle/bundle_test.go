@@ -1,7 +1,10 @@
 package bundle
 
 import (
+	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -21,7 +24,7 @@ func TestBundleManager(t *testing.T) {
 		t.Fatalf("bundle should not exist before creation")
 	}
 
-	b, err := bm.Create(id, "")
+	b, err := bm.Create(context.Background(), id, nil)
 	if err != nil {
 		t.Fatalf("failed to create bundle: %v", err)
 	}
@@ -70,7 +73,7 @@ func TestBundleManager_RejectsInvalidAndTraversalIDs(t *testing.T) {
 	bm := NewBundleManager(layout)
 
 	validID := "a1b2c3d4e5f6"
-	if _, err := bm.Create(validID, ""); err != nil {
+	if _, err := bm.Create(context.Background(), validID, nil); err != nil {
 		t.Fatalf("failed to create valid bundle: %v", err)
 	}
 
@@ -89,7 +92,7 @@ func TestBundleManager_RejectsInvalidAndTraversalIDs(t *testing.T) {
 		if bm.Exists(badID) {
 			t.Errorf("Exists(%q) should return false", badID)
 		}
-		if _, err := bm.Create(badID, ""); err == nil {
+		if _, err := bm.Create(context.Background(), badID, nil); err == nil {
 			t.Errorf("Create(%q) should fail, got nil", badID)
 		}
 		if _, err := bm.Get(badID); err == nil {
@@ -103,5 +106,28 @@ func TestBundleManager_RejectsInvalidAndTraversalIDs(t *testing.T) {
 	// Ensure the valid bundle and containers directory are untouched
 	if !bm.Exists(validID) {
 		t.Fatalf("valid bundle %q was unexpectedly removed", validID)
+	}
+}
+
+// failingSource : 파일을 하나 쓴 뒤 실패하는 RootFSSource
+type failingSource struct{ err error }
+
+func (s failingSource) Unpack(_ context.Context, dir string) error {
+	if err := os.WriteFile(filepath.Join(dir, "partial"), []byte("x"), 0644); err != nil {
+		return err
+	}
+	return s.err
+}
+
+// RootFS를 푸는 데 실패하면 만들다 만 bundle 디렉터리가 남지 않아야 한다
+func TestBundleManager_CreateRemovesBundleOnUnpackFailure(t *testing.T) {
+	bm := NewBundleManager(NewLayout(t.TempDir()))
+	id, want := "c8a19d3f10be", errors.New("broken layer")
+
+	if _, err := bm.Create(context.Background(), id, failingSource{want}); !errors.Is(err, want) {
+		t.Fatalf("got %v, want the unpack error", err)
+	}
+	if bm.Exists(id) {
+		t.Error("bundle directory should be removed after a failed unpack")
 	}
 }

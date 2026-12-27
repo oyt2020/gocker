@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // RuncClient runc CLI 관리 인터페이스
@@ -36,6 +37,16 @@ func NewRuncClient(binaryPath string) RuncClient {
 	return &runcClient{binaryPath: binaryPath}
 }
 
+// command : 실행할 runc 명령을 준비한다. gocker와 다른 프로세스 그룹에 둔다.
+//
+// Ctrl+C나 터미널 창이 닫힐 때의 신호는 터미널의 프로세스 그룹 전체에 전달된다. 같은 그룹에 두면 gocker가 정리하려고 실행한
+// `runc delete`까지 죽어 컨테이너가 남는다. runc를 언제 중단할지는 gocker가 ctx로 정한다.
+func (r *runcClient) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, r.binaryPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
 // Create : `runc create --bundle <bundleDir> [--pid-file <pidFile>] [--console-socket <sock>] <id>` 명령어 실행
 func (r *runcClient) Create(ctx context.Context, id, bundleDir, pidFile string, ioOpts *IOOption) error {
 	runcLogPath := filepath.Join(bundleDir, "runc.log")
@@ -53,7 +64,7 @@ func (r *runcClient) Create(ctx context.Context, id, bundleDir, pidFile string, 
 	}
 	args = append(args, id)
 
-	cmd := exec.CommandContext(ctx, r.binaryPath, args...)
+	cmd := r.command(ctx, args...)
 
 	if ioOpts != nil {
 		if ioOpts.Stdin != nil {
@@ -80,7 +91,7 @@ func (r *runcClient) Create(ctx context.Context, id, bundleDir, pidFile string, 
 
 // Start : `runc start <id>` 명령어 실행
 func (r *runcClient) Start(ctx context.Context, id string) error {
-	cmd := exec.CommandContext(ctx, r.binaryPath, "start", id)
+	cmd := r.command(ctx, "start", id)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -95,7 +106,7 @@ func (r *runcClient) Kill(ctx context.Context, id, signal string) error {
 	if signal == "" {
 		signal = "SIGTERM"
 	}
-	cmd := exec.CommandContext(ctx, r.binaryPath, "kill", id, signal)
+	cmd := r.command(ctx, "kill", id, signal)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -113,7 +124,7 @@ func (r *runcClient) Delete(ctx context.Context, id string, force bool) error {
 	}
 	args = append(args, id)
 
-	cmd := exec.CommandContext(ctx, r.binaryPath, args...)
+	cmd := r.command(ctx, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
@@ -125,7 +136,7 @@ func (r *runcClient) Delete(ctx context.Context, id string, force bool) error {
 
 // State : `runc state <id>` 명령어 실행
 func (r *runcClient) State(ctx context.Context, id string) (*RuncState, error) {
-	cmd := exec.CommandContext(ctx, r.binaryPath, "state", id)
+	cmd := r.command(ctx, "state", id)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -158,7 +169,7 @@ func (r *runcClient) Run(ctx context.Context, id, bundleDir, pidFile string, ioO
 	}
 	args = append(args, id)
 
-	cmd := exec.CommandContext(ctx, r.binaryPath, args...)
+	cmd := r.command(ctx, args...)
 
 	if ioOpts != nil {
 		cmd.Stdin = ioOpts.Stdin

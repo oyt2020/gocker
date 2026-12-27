@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -69,6 +70,16 @@ func (subreaper) Wait(ctx context.Context, pid int) (int, error) {
 	case <-ctx.Done():
 		return -1, ctx.Err()
 	}
+}
+
+func (subreaper) Signal(pid int, sig syscall.Signal) error {
+	if pid <= 0 { // 0과 음수는 프로세스 그룹 전체를 뜻한다
+		return fmt.Errorf("invalid pid %d", pid)
+	}
+	if err := unix.Kill(pid, sig); err != nil && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("send %s to process %d: %w", unix.SignalName(sig), pid, err)
+	}
+	return nil
 }
 
 // exitCodeOf : wait 상태를 종료 코드로 변환한다

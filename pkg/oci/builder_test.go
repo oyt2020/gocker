@@ -3,6 +3,7 @@ package oci
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -51,5 +52,38 @@ func TestSpecBuilder(t *testing.T) {
 
 	if loadedSpec.Hostname != spec.Hostname {
 		t.Errorf("hostname mismatch after load: got %s, expected %s", loadedSpec.Hostname, spec.Hostname)
+	}
+}
+
+func TestSpecBuilder_EnvAndCwd(t *testing.T) {
+	const defaultPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	cases := []struct {
+		name string
+		env  []string
+		want []string
+	}{
+		{"defaults only", nil, []string{defaultPath, "TERM=xterm"}},
+		{"missing defaults are filled in", []string{"A=1"}, []string{defaultPath, "TERM=xterm", "A=1"}},
+		{"given values win", []string{"PATH=/opt/bin", "TERM=vt100"}, []string{"PATH=/opt/bin", "TERM=vt100"}},
+		{"similar names are not confused", []string{"PATHS=x"}, []string{defaultPath, "TERM=xterm", "PATHS=x"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			spec, err := NewSpecBuilder().Build(SpecOptions{Env: c.env, Cwd: "/srv"})
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if !slices.Equal(spec.Process.Env, c.want) {
+				t.Errorf("env: got %q, want %q", spec.Process.Env, c.want)
+			}
+			if spec.Process.Cwd != "/srv" {
+				t.Errorf("cwd: got %q", spec.Process.Cwd)
+			}
+		})
+	}
+
+	spec, err := NewSpecBuilder().Build(SpecOptions{})
+	if err != nil || spec.Process.Cwd != "/" {
+		t.Errorf("default cwd: got %q (err=%v), want /", spec.Process.Cwd, err)
 	}
 }
