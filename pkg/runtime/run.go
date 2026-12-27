@@ -1,0 +1,273 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/moby/sys/signal"
+
+	"github.com/oyt2020/gocker/pkg/store"
+)
+
+// ErrStdinNotFile 가상 터미널 없이 표준 입력을 연결하려면 *os.File이어야 한다.
+// 파일이 아닌 Reader는 os/exec가 파이프와 복사 고루틴으로 중계하는데, 그러면 `runc create`가 입력이 끝날 때까지 반환하지 않는다.
+var ErrStdinNotFile = errors.New("stdin must be an *os.File when no terminal is allocated")
+
+// RunOptions Run 옵션
+type RunOptions struct {
+	CreateOptions
+	Detach bool
+
+	// 아래는 포그라운드 실행에서만 쓴다. detach된 컨테이너는 gocker보다 오래 살기 때문에 gocker의 입출력에 연결하지 않는다.
+	// 그 입출력은 shim이 맡고, 나중에 Attach로 붙을 수 있다.
+
+	// Stdin 컨테이너에 전달할 입력 (nil이면 전달하지 않고, 컨테이너의 stdin은 /dev/null이 된다)
+	//   - terminal 모드   : PTY master로 복사한다
+	//   - terminal 아님   : 컨테이너 프로세스의 stdin에 직접 연결한다. *os.File이어야 한다 (ErrStdinNotFile)
+	Stdin io.Reader
+	// Stdout / Stderr 컨테이너의 출력 대상. terminal 모드에서는 둘이 합쳐져 Stdout으로만 나온다. nil이면 버린다.
+	// terminal 모드가 아닐 때 *os.File이면 컨테이너에 직접 연결하고, 그 밖의 Writer면 파이프로 받아 옮긴다.
+	Stdout io.Writer
+	Stderr io.Writer
+	// TerminalSizes 사용자 터미널의 크기. terminal 모드에서 컨테이너의 가상 터미널을 여기에 맞춘다. 없으면 nil이다.
+	// 지금 크기가 들어 있어야 하고, 바뀔 때마다 새 크기를 넣는다.
+	TerminalSizes <-chan TerminalSize
+}
+
+// RunResult Run 결과
+type RunResult struct {
+	ID string // 할당된 컨테이너 ID
+	// ExitCode 포그라운드 실행이면 컨테이너 프로세스의 종료 코드 (시그널로 죽었으면 128+시그널 번호).
+	// detach면 0, 종료 코드를 얻지 못하고 실패하면 -1이다.
+	ExitCode int
+}
+
+// defaultCancelStopTimeout 포그라운드 실행이 취소되었을 때 SIGTERM 이후 종료를 기다리는 기본 시간.
+// 사용자가 Ctrl+C를 누르고 기다리는 상황이므로 stop의 기본 타임아웃(10초)보다 짧게 잡는다.
+const defaultCancelStopTimeout = 2 * time.Second
+
+// Run : `runc create` + `runc start` 를 동시에 수행
+//
+// 포그라운드(detach가 아님)에서는 컨테이너가 끝날 때까지 기다려 종료 코드를 반환한다. 이를 위해 gocker가
+// child subreaper가 되어 컨테이너 init 프로세스를 입양하고 직접 wait한다 (pkg/reaper 참고).
+// detach에서는 gocker가 컨테이너보다 먼저 끝나므로 같은 일을 shim이 맡아 종료 코드를 레코드에 남긴다 (Create, shim.go).
+//
+// 포그라운드 실행 중 ctx가 취소되면 컨테이너를 종료 신호(기본 SIGTERM) → (대기) → SIGKILL 순으로 끝낸 뒤 그 종료 코드를 반환한다
+// (waitForExit 참고). 컨테이너를 남겨 둔 채 반환하지 않는다.
+//
+// 정리(--rm, 시작 실패 후 삭제)가 실패하면 그 에러도 함께 반환한다.
+func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResult, err error) {
+	// 포그라운드 + 가상 터미널 X 에서 컨테이너에 직접 연결할 표준 입력 (아무것도 만들기 전에 검증한다)
+	var stdin *os.File
+	if !opts.Detach && !opts.Terminal && opts.Stdin != nil {
+		f, ok := opts.Stdin.(*os.File)
+		if !ok {
+			return RunResult{ExitCode: -1}, ErrStdinNotFile
+		}
+		stdin = f
+	}
+
+	id, err := ensureID(opts.ID)
+	if err != nil {
+		return RunResult{ExitCode: -1}, err
+	}
+	opts.ID = id
+	// ID는 생성 단계 이전에 할당되므로 실패 시에도 채워질 수 있다 (해당 컨테이너는 롤백으로 정리됨)
+	result = RunResult{ID: id, ExitCode: -1}
+
+	if !opts.Detach {
+		// 입양은 부모(runc create)가 죽는 시점에 결정되므로 반드시 runc create 이전에 subreaper가 되어야 한다
+		if err := r.reaper.Adopt(); err != nil {
+			return result, fmt.Errorf("become child subreaper: %w", err)
+		}
+	}
+
+	if opts.AutoRemove && !opts.Detach { // detach면 컨테이너가 끝날 때 shim이 지운다
+		defer func() {
+			if cErr := r.cleanup(id); cErr != nil {
+				err = errors.Join(err, cErr)
+			}
+		}()
+	}
+
+	var proc containerProcess // detach면 shim이 맡으므로 비어 있다
+	if opts.Detach {
+		_, err = r.Create(ctx, opts.CreateOptions)
+	} else {
+		proc, err = r.createForeground(ctx, opts, stdin)
+	}
+	if err != nil {
+		return result, fmt.Errorf("create container: %w", err)
+	}
+
+	// 어느 경로로 반환하든 그 전에 출력을 모두 옮긴다. 그래서 호출자가 곧바로 자기 터미널의 raw 모드를 풀어도 컨테이너의 출력이 섞이지 않는다.
+	defer func() { _ = proc.closeOutput() }()
+	if proc.terminal != nil {
+		feedTerminal(proc.terminal, opts.Stdin, opts.TerminalSizes)
+	}
+
+	if err := r.start(ctx, id); err != nil {
+		err = fmt.Errorf("start container: %w", err)
+		if cErr := r.cleanup(id); cErr != nil {
+			err = errors.Join(err, cErr)
+		}
+		return result, err
+	}
+
+	if opts.Detach {
+		result.ExitCode = 0
+		return result, nil
+	}
+
+	exit := r.waitForExit(ctx, id, proc.pid, r.cancelStopTimeout)
+	if exit.err != nil {
+		return result, exit.err
+	}
+	result.ExitCode = exit.code
+	// 종료 코드를 먼저 기록한다. 남은 출력을 옮기는 일은 받는 쪽이 느리면(예: `| less`) 오래 걸릴 수 있다.
+	err = r.recordExit(id, exit)
+	return result, errors.Join(err, proc.closeOutput())
+}
+
+// createForeground : shim 없이 gocker가 직접 `runc create`를 실행해 컨테이너의 부모가 된다. 호출 전에 reaper.Adopt가 불려 있어야 한다.
+func (r *runcRuntime) createForeground(ctx context.Context, opts RunOptions, stdin *os.File) (proc containerProcess, err error) {
+	_, err = r.create(ctx, opts.CreateOptions, func() (err error) {
+		proc, err = r.runcCreate(ctx, opts.ID, processIO{
+			terminal: opts.Terminal,
+			stdin:    stdin,
+			stdout:   opts.Stdout,
+			stderr:   opts.Stderr,
+		})
+		return err
+	})
+	return proc, err
+}
+
+// containerExit 수거한 컨테이너 init 프로세스의 종료 상태
+type containerExit struct {
+	code int
+	at   time.Time
+	err  error // 종료 상태를 얻지 못한 이유. nil이 아니면 나머지는 의미가 없다.
+}
+
+// waitForExit : 입양한 컨테이너 init 프로세스(pid)가 끝날 때까지 기다려 종료 상태를 수거(reap)한다.
+// 호출 전에 reaper.Adopt가 `runc create`보다 먼저 불려 있어야 한다. 레코드에 남기는 것은 호출자가 한다 (recordExit).
+//
+// 컨테이너가 이미 끝났어도 수거 전까지는 좀비로 남아 있으므로 종료 코드를 놓치지 않는다.
+//
+// ctx가 취소되면(이 프로세스가 SIGINT / SIGTERM을 받은 경우 등) 기다리기를 그만두는 대신 컨테이너를 끝낸다 (terminate).
+// 컨테이너는 자신을 맡은 프로세스(포그라운드 run 또는 shim)와 수명을 같이한다: 그대로 반환하면 컨테이너가 돌볼 프로세스 없이
+// 남고 종료 코드도 잃는다. 이 경우에도 반환값은 컨테이너의 실제 종료 코드이며, 취소 자체는 에러로 보고하지 않는다.
+// grace는 취소되었을 때 종료 신호를 보내고 SIGKILL로 넘어가기 전까지 기다리는 시간이다.
+func (r *runcRuntime) waitForExit(ctx context.Context, id string, pid int, grace time.Duration) containerExit {
+	// wait는 ctx와 무관하게 끝까지 유지한다. 종료 상태는 한 번만 수거할 수 있으므로, 취소되었다고 wait를 버리면
+	// 그 뒤에 컨테이너를 멈추더라도 종료 코드를 얻을 방법이 없다.
+	exited := make(chan containerExit, 1)
+	go func() {
+		code, err := r.reaper.Wait(context.Background(), pid)
+		exited <- containerExit{code, time.Now().UTC(), err}
+	}()
+
+	var exit containerExit
+	select {
+	case exit = <-exited:
+	case <-ctx.Done():
+		exit = r.terminate(id, pid, exited, grace)
+	}
+	if exit.err != nil {
+		exit.err = fmt.Errorf("wait container process: %w", exit.err)
+	}
+	return exit
+}
+
+// terminate : 취소된 실행의 컨테이너를 끝내고 wait 결과를 반환한다.
+// stop과 같은 절차다: 종료 신호(기본 SIGTERM)를 보내 스스로 정리할 기회를 주고, grace 안에 끝나지 않으면 SIGKILL을 보낸다.
+//
+// stop과 달리 runc를 쓰지 않는다. 이 프로세스가 컨테이너의 부모이므로 exited(wait 결과)가 종료 순간을 정확히 알려주고, 신호도 직접
+// 보낼 수 있다. 직접 보내는 것은 꼭 필요하다: systemd는 세션이나 시스템을 정리할 때 이 프로세스가 속한 cgroup 전체에 SIGTERM을
+// 보내므로, 그때 새로 실행한 `runc kill`은 신호를 전하기 전에 죽을 수 있다. 그러면 컨테이너가 정리할 기회 없이 SIGKILL로 끝난다.
+func (r *runcRuntime) terminate(id string, pid int, exited <-chan containerExit, grace time.Duration) containerExit {
+	// 신호 전송이 실패해도 멈추지 않는다: 종료 신호를 못 보냈으면 바로 SIGKILL로 넘어가고,
+	// 끝내 종료를 확인하지 못했을 때 그 원인으로 함께 보고한다.
+	stopSignal := store.DefaultStopSignal
+	if meta, err := r.store.Get(id); err == nil {
+		stopSignal = meta.TerminationSignal()
+	}
+	termErr := r.signalInit(pid, stopSignal)
+	if termErr == nil {
+		select {
+		case exit := <-exited:
+			return exit
+		case <-time.After(grace):
+		}
+	}
+
+	killErr := r.signalInit(pid, "SIGKILL")
+	select {
+	case exit := <-exited:
+		return exit
+	case <-time.After(r.killWaitTimeout):
+		return containerExit{err: errors.Join(
+			fmt.Errorf("container %q is still running %s after SIGKILL", id, r.killWaitTimeout),
+			termErr, killErr,
+		)}
+	}
+}
+
+// signalInit : 이 프로세스가 맡은 컨테이너의 init 프로세스에 직접 신호를 보낸다. name은 레코드의 stopSignal처럼 이름이나 번호다.
+func (r *runcRuntime) signalInit(pid int, name string) error {
+	sig, err := signal.ParseSignal(name)
+	if err != nil {
+		return fmt.Errorf("stop signal %q: %w", name, err)
+	}
+	return r.reaper.Signal(pid, sig)
+}
+
+// recordExit : 수거한 종료 코드와 종료 시각을 레코드에 남기고 STOPPED로 전환한다.
+// 기다리는 사이 다른 gocker 프로세스가 컨테이너를 삭제했다면 남길 곳이 없으므로 아무것도 하지 않는다.
+func (r *runcRuntime) recordExit(id string, exit containerExit) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("record exit code: %w", err)
+		}
+	}()
+
+	unlock, err := r.store.Lock(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	meta, err := r.store.Get(id)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// RUNNING → STOPPED. 그 사이 stop이 먼저 STOPPED로 바꿨어도(같은 상태로의 전환) 종료 코드는 채운다.
+	if err := meta.TransitionTo(StateStopped); err != nil {
+		return err
+	}
+	// 시작하지 않은 컨테이너라면 끝난 것은 사용자의 명령이 아니라 시작을 기다리던 runc다. 그 종료 코드는 뜻이 없으므로 남기지 않는다.
+	if !meta.StartedAt.IsZero() {
+		meta.ExitCode = &exit.code
+		meta.FinishedAt = exit.at
+	}
+	return r.store.Put(meta)
+}
+
+// cleanup : 실패 경로 / --rm 에서 컨테이너를 강제 삭제한다. 이미 없으면(롤백 등으로 정리됨) 할 일이 없다.
+// 호출자의 ctx가 취소된 뒤에도 정리는 끝까지 해야 하므로 별도의 컨텍스트를 쓴다.
+func (r *runcRuntime) cleanup(id string) error {
+	err := r.remove(context.Background(), id, true)
+	if err == nil || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return fmt.Errorf("clean up container %s: %w", id, err)
+}

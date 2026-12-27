@@ -1,0 +1,122 @@
+package cli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/oyt2020/gocker/pkg/runtime"
+)
+
+func (d *Dispatcher) handleRun(ctx context.Context, args []string) error {
+	runCmd := flag.NewFlagSet("run", flag.ContinueOnError)
+
+	name := runCmd.String("name", "", "컨테이너 이름 지정")
+	detach := runCmd.Bool("d", false, "백그라운드에서 실행")
+	rm := runCmd.Bool("rm", false, "컨테이너 종료 시 자동 삭제")
+	tty := runCmd.Bool("t", false, "가상 터미널(TTY) 할당")
+	interactive := runCmd.Bool("i", false, "표준 입력(stdin)을 컨테이너에 연결 (-d에서는 무시됨)")
+	it := runCmd.Bool("it", false, "대화형 가상 터미널 할당 (-i -t)")
+	rootfs := runCmd.String("rootfs", "", "이미지 대신 사용할 로컬 RootFS 아카이브 `경로`")
+	hostname := runCmd.String("hostname", "", "컨테이너 호스트명 지정")
+	process := addProcessFlags(runCmd)
+
+	runCmd.Usage = func() {
+		fmt.Println("Usage: gocker run [OPTIONS] IMAGE [COMMAND] [ARG...]")
+		fmt.Println("\n이미지로 새 컨테이너를 생성하고 시작합니다. 로컬에 없는 이미지는 자동으로 다운로드합니다.")
+		fmt.Println("\nOptions:")
+		runCmd.PrintDefaults()
+		fmt.Println("\nExamples:")
+		fmt.Println("  # 컨테이너 백그라운드 실행")
+		fmt.Println("  gocker run -d --name web nginx")
+		fmt.Println("\n  # 대화형 쉘 실행")
+		fmt.Println("  gocker run -it alpine sh")
+		fmt.Println("\n  # 일회성 명령어 실행 후 자동 삭제")
+		fmt.Println("  gocker run --rm alpine echo 'Hello Gocker'")
+		fmt.Println("\n  # 백그라운드로 실행하고 끝나면 자동 삭제")
+		fmt.Println("  gocker run -d --rm --name job alpine sleep 60")
+		fmt.Println("\n  # 환경 변수와 작업 디렉터리 지정")
+		fmt.Println("  gocker run --rm -e GREETING=hi -w /tmp alpine sh -c 'echo $GREETING; pwd'")
+		fmt.Println("\n  # 특정 RootFS 아카이브 지정 실행")
+		fmt.Println("  gocker run --rootfs assets/alpine-minirootfs.tar.gz sh")
+	}
+
+	if err := runCmd.Parse(args); err != nil {
+		return err
+	}
+
+	if *it {
+		*tty = true
+		*interactive = true
+	}
+
+	src, err := d.resolveSource(ctx, *rootfs, runCmd.Args())
+	if err != nil {
+		return err
+	}
+	proc, err := process.resolve(src.config, src.command)
+	if err != nil {
+		return err
+	}
+
+	opts := runtime.RunOptions{
+		CreateOptions: runtime.CreateOptions{
+			Name:       *name,
+			Image:      src.name,
+			RootFS:     src.rootfs,
+			Command:    proc.Args,
+			Env:        proc.Env,
+			WorkingDir: proc.WorkingDir,
+			StopSignal: proc.StopSignal,
+			Terminal:   *tty,
+			Hostname:   *hostname,
+			AutoRemove: *rm,
+		},
+		Detach: *detach,
+	}
+
+	// stdio 연결 정책은 CLI가 결정한다:
+	//   - detach: 출력 대상을 지정하지 않음 → shim이 container.log에 기록 (gocker의 stdout을 물고 있지 않도록)
+	//   - foreground: 컨테이너 출력을 현재 터미널로 연결
+	//   - 표준 입력: TTY(-t)면 키 입력을 전달하기 위해 항상 연결하고, TTY가 아니면 -i를 준 경우에만 연결한다
+	//     (예: echo x | gocker run -i alpine cat). 연결하지 않으면 컨테이너의 stdin은 /dev/null이다.
+	if !*detach {
+		opts.Stdout = os.Stdout
+		opts.Stderr = os.Stderr
+		if *tty || *interactive {
+			opts.Stdin = os.Stdin
+		}
+		// 출력을 받던 쪽이 먼저 끝나면(`run -t ... | head`) gocker의 쓰기가 실패하면서 SIGPIPE가 온다. 기본 동작대로 죽으면 돌볼 프로세스가
+		// 없는 컨테이너가 남으므로, 터미널 창이 닫혔을 때처럼 컨테이너를 끝내고 정리한다.
+		ctx, _ = signal.NotifyContext(ctx, syscall.SIGPIPE)
+	}
+
+	// 포그라운드 + TTY: 현재 터미널을 raw 모드로 전환하고 (키 입력을 컨테이너 PTY로 그대로 전달) 크기를 컨테이너에 맞춘다.
+	// Run은 반환 전에 출력 복사를 끝내므로, 반환 직후의 복구 시점에는 컨테이너 출력이 더 이상 쓰이지 않는다.
+	// 복구는 defer가 아니라 Run 직후 명시적으로 호출한다 (아래 os.Exit는 defer를 실행하지 않음).
+	restore := func() {}
+	if *tty && !*detach {
+		opts.TerminalSizes = terminalSizes(os.Stdout, os.Stdin)
+		restore = makeRawTerminal(os.Stdin)
+	}
+
+	result, err := d.rt.Run(ctx, opts)
+	restore()
+	if err != nil {
+		return err
+	}
+
+	if *detach {
+		fmt.Println(result.ID)
+		return nil
+	}
+
+	if result.ExitCode != 0 {
+		os.Exit(result.ExitCode)
+	}
+
+	return nil
+}
