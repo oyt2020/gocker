@@ -25,6 +25,7 @@ import (
 	"github.com/oyt2020/gocker/pkg/oci"
 	"github.com/oyt2020/gocker/pkg/reaper"
 	"github.com/oyt2020/gocker/pkg/runc"
+	"github.com/oyt2020/gocker/pkg/shim"
 	"github.com/oyt2020/gocker/pkg/store"
 )
 
@@ -2393,6 +2394,71 @@ func TestRun_StartFailureCleansUpBeforeOthersCanStart(t *testing.T) {
 			}
 			if len(e.runc.deleted) != 1 {
 				t.Fatalf("deleted = %v, want one deletion", e.runc.deleted)
+			}
+			e.assertNoTrace(t, id)
+		})
+	}
+}
+
+// runRecovered : Run에서 난 패닉을 복구한 호출자를 흉내 낸다. want로 패닉이 나지 않으면 테스트가 실패한다.
+func (e *testEnv) runRecovered(t *testing.T, want string, opts RunOptions) {
+	t.Helper()
+	defer func() {
+		if got := recover(); got != want {
+			t.Fatalf("recovered %v, want the panic %q", got, want)
+		}
+	}()
+	_, _ = e.rt.Run(context.Background(), opts)
+}
+
+// assertUnlocked : 컨테이너 잠금과 shim 잠금을 아무도 쥐고 있지 않은지 기다리지 않고 확인한다
+func (e *testEnv) assertUnlocked(t *testing.T, id string) {
+	t.Helper()
+	f, err := os.Open(filepath.Join(e.layout.StateDir(), id+".lock"))
+	if err == nil {
+		defer f.Close()
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Errorf("container lock is still held: %v", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) { // 레코드가 없으면 잠금 파일도 풀 때 지워진다
+		t.Fatalf("open container lock: %v", err)
+	}
+
+	watcher, err := shim.Watch(e.layout.ShimLockPath(id))
+	if err != nil {
+		t.Fatalf("watch shim lock: %v", err)
+	}
+	defer watcher.Close()
+	if alive, err := watcher.Alive(); err != nil || alive {
+		t.Errorf("shim lock is still held: alive=%t, %v", alive, err)
+	}
+}
+
+// 만들거나 시작하다가 패닉이 나도 잠금을 푼다. 호출자가 복구하고 계속 실행되면 같은 컨테이너에 대한 다음 요청이 영영 기다리게 되기 때문이다.
+func TestRun_PanicReleasesLocks(t *testing.T) {
+	const id = "aabbccddeeff"
+	for _, detach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unpack/detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			rootfs := unpackFunc(func(string) error { panic("unpack") })
+			e.runRecovered(t, "unpack", RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id, RootFS: rootfs}})
+			e.assertUnlocked(t, id)
+		})
+		t.Run(fmt.Sprintf("start/detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			e.runc.onStart = func() { panic("start") }
+			e.runRecovered(t, "start", RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id}, Stdout: &bytes.Buffer{}})
+			e.assertUnlocked(t, id)
+			if t.Failed() {
+				return
+			}
+			// 포그라운드면 컨테이너의 출력을 옮기던 파이프도 닫혀 있다
+			if err := e.runc.write(logs.Stdout, "x"); !detach && !errors.Is(err, syscall.EPIPE) {
+				t.Errorf("write to the container output = %v, want EPIPE", err)
+			}
+			// 만들어진 컨테이너는 남지만, 다음 요청이 기다리지 않고 정리할 수 있다
+			if err := e.rt.Delete(context.Background(), id, true); err != nil {
+				t.Errorf("delete after the panic: %v", err)
 			}
 			e.assertNoTrace(t, id)
 		})
