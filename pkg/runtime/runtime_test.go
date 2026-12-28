@@ -2400,15 +2400,15 @@ func TestRun_StartFailureCleansUpBeforeOthersCanStart(t *testing.T) {
 	}
 }
 
-// runRecovered : Run에서 난 패닉을 복구한 호출자를 흉내 낸다. want로 패닉이 나지 않으면 테스트가 실패한다.
-func (e *testEnv) runRecovered(t *testing.T, want string, opts RunOptions) {
+// assertPanics : f에서 난 패닉을 복구한 호출자를 흉내 낸다. want로 패닉이 나지 않으면 테스트가 실패한다.
+func assertPanics(t *testing.T, want string, f func()) {
 	t.Helper()
 	defer func() {
 		if got := recover(); got != want {
 			t.Fatalf("recovered %v, want the panic %q", got, want)
 		}
 	}()
-	_, _ = e.rt.Run(context.Background(), opts)
+	f()
 }
 
 // assertUnlocked : 컨테이너 잠금과 shim 잠금을 아무도 쥐고 있지 않은지 기다리지 않고 확인한다
@@ -2441,13 +2441,25 @@ func TestRun_PanicReleasesLocks(t *testing.T) {
 		t.Run(fmt.Sprintf("unpack/detach=%t", detach), func(t *testing.T) {
 			e := newTestEnv(t)
 			rootfs := unpackFunc(func(string) error { panic("unpack") })
-			e.runRecovered(t, "unpack", RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id, RootFS: rootfs}})
+			assertPanics(t, "unpack", func() {
+				_, _ = e.rt.Run(context.Background(), RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id, RootFS: rootfs}})
+			})
 			e.assertUnlocked(t, id)
+			if t.Failed() {
+				return
+			}
+			// 번들도 남지 않아 같은 ID를 다시 쓸 수 있다
+			e.assertNoTrace(t, id)
+			if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id}); err != nil {
+				t.Errorf("create after the panic: %v", err)
+			}
 		})
 		t.Run(fmt.Sprintf("start/detach=%t", detach), func(t *testing.T) {
 			e := newTestEnv(t)
 			e.runc.onStart = func() { panic("start") }
-			e.runRecovered(t, "start", RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id}, Stdout: &bytes.Buffer{}})
+			assertPanics(t, "start", func() {
+				_, _ = e.rt.Run(context.Background(), RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id}, Stdout: &bytes.Buffer{}})
+			})
 			e.assertUnlocked(t, id)
 			if t.Failed() {
 				return
@@ -2457,6 +2469,41 @@ func TestRun_PanicReleasesLocks(t *testing.T) {
 				t.Errorf("write to the container output = %v, want EPIPE", err)
 			}
 			// 만들어진 컨테이너는 남지만, 다음 요청이 기다리지 않고 정리할 수 있다
+			if err := e.rt.Delete(context.Background(), id, true); err != nil {
+				t.Errorf("delete after the panic: %v", err)
+			}
+			e.assertNoTrace(t, id)
+		})
+	}
+}
+
+// panickingRunc : 신호를 보내거나 지울 때 패닉이 나는 runc.RuncClient
+type panickingRunc struct{ runc.RuncClient }
+
+func (panickingRunc) Kill(context.Context, string, string) error { panic("kill") }
+func (panickingRunc) Delete(context.Context, string, bool) error { panic("delete") }
+
+// stop이나 rm을 하다가 패닉이 나도 컨테이너 잠금을 푼다
+func TestEndContainer_PanicReleasesLock(t *testing.T) {
+	cases := map[string]func(rt ContainerRuntime, id string){
+		"kill":   func(rt ContainerRuntime, id string) { _ = rt.Stop(context.Background(), id, time.Second) },
+		"delete": func(rt ContainerRuntime, id string) { _ = rt.Delete(context.Background(), id, true) },
+	}
+	for want, end := range cases {
+		t.Run(want, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.runc.keepRunning = true
+			id := e.runDetached(t)
+			impl := e.rt.(*runcRuntime)
+			impl.runcClient = panickingRunc{e.runc}
+
+			assertPanics(t, want, func() { end(e.rt, id) })
+			e.assertUnlocked(t, id)
+			if t.Failed() {
+				return
+			}
+			// 다음 요청이 기다리지 않고 정리할 수 있다
+			impl.runcClient = e.runc
 			if err := e.rt.Delete(context.Background(), id, true); err != nil {
 				t.Errorf("delete after the panic: %v", err)
 			}

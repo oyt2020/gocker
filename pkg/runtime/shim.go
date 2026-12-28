@@ -100,32 +100,43 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string, users *attach.S
 //
 // 컨테이너가 끝나면 맡은 프로세스도 컨테이너 잠금을 잡아 종료 코드를 기록한다. 그래서 반드시 잠금을 푼 뒤에 기다린다.
 func (r *runcRuntime) endContainer(ctx context.Context, id string, action func() error) error {
-	unlock, err := r.store.Lock(id)
-	if err != nil {
-		return err
-	}
-	wait, err := r.endLocked(id, action)
-	unlock() // 레코드가 지워졌으면 잠금 파일도 함께 정리된다
+	wait, err := r.endInLock(id, action)
 	if err != nil {
 		return err
 	}
 	return wait(ctx)
 }
 
-// endLocked : endContainer에서 컨테이너 잠금을 쥐고 하는 부분. 성공하면 호출자가 잠금을 푼 뒤에 wait를 한 번 불러야 한다.
+// endInLock : endContainer에서 컨테이너 잠금을 잡고 푸는 부분. 반환했을 때는 잠금이 풀려 있다.
+func (r *runcRuntime) endInLock(id string, action func() error) (wait func(context.Context) error, err error) {
+	unlock, err := r.store.Lock(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock() // 패닉이 나도 풀린다. 레코드가 지워졌으면 잠금 파일도 함께 정리된다
+	return r.endLocked(id, action)
+}
+
+// endLocked : action을 실행하고, 맡은 프로세스를 기다리는 wait를 돌려준다. 컨테이너 잠금을 쥔 채 부른다.
+// 성공하면 호출자가 잠금을 푼 뒤에 wait를 한 번 불러야 한다. 실패하면 wait는 nil이다.
+//
 // 맡은 프로세스가 쥔 잠금 파일은 번들과 함께 지워지므로 action을 실행하기 전에 열어 둔다.
 func (r *runcRuntime) endLocked(id string, action func() error) (wait func(context.Context) error, err error) {
 	watcher, err := shim.Watch(r.bundleMgr.Layout().ShimLockPath(id))
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if wait == nil { // 실패했거나 패닉이 났다
+			watcher.Close()
+		}
+	}()
 	timeout := r.shimExitTimeout
 	if meta, err := r.store.Get(id); err == nil && meta.AutoRemove {
 		timeout = r.shimRemoveTimeout
 	}
 
 	if err := action(); err != nil {
-		watcher.Close()
 		return nil, err
 	}
 	return func(ctx context.Context) error {
