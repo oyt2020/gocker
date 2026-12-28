@@ -131,3 +131,32 @@ func TestBundleManager_CreateRemovesBundleOnUnpackFailure(t *testing.T) {
 		t.Error("bundle directory should be removed after a failed unpack")
 	}
 }
+
+// panickingSource : 파일을 하나 쓴 뒤 패닉이 나는 RootFSSource
+type panickingSource struct{}
+
+func (panickingSource) Unpack(ctx context.Context, dir string) error {
+	_ = failingSource{}.Unpack(ctx, dir)
+	panic("broken layer")
+}
+
+// RootFS를 풀다가 패닉이 나도 마찬가지다. 남으면 호출자가 복구해도 같은 ID로 다시 만들 수 없다.
+func TestBundleManager_CreateRemovesBundleOnUnpackPanic(t *testing.T) {
+	bm := NewBundleManager(NewLayout(t.TempDir()))
+	const id = "c8a19d3f10be"
+
+	func() {
+		defer func() {
+			if got := recover(); got != "broken layer" {
+				t.Fatalf("recovered %v, want the unpack panic", got)
+			}
+		}()
+		_, _ = bm.Create(context.Background(), id, panickingSource{})
+	}()
+	if bm.Exists(id) {
+		t.Error("bundle directory should be removed after a panic")
+	}
+	if _, err := bm.Create(context.Background(), id, nil); err != nil {
+		t.Errorf("create after the panic: %v", err)
+	}
+}

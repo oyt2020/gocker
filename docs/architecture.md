@@ -152,7 +152,7 @@ sequenceDiagram
     R->>X: runc create
     Note over X: runc create가 끝나면 init 프로세스는<br/>고아가 되어 gocker에 입양된다
     R->>X: runc start
-    R->>S: 레코드 저장 (RUNNING, pid)
+    R->>S: 레코드 저장 (RUNNING, pid), Unlock(id)
     R->>P: Wait(pid)
     P-->>R: 종료 코드 3
     R->>S: 레코드 저장 (STOPPED, exitCode 3)
@@ -190,9 +190,8 @@ sequenceDiagram
     H->>X: runc create
     Note over H,X: runc create가 끝나면 init 프로세스는<br/>shim에 입양된다
     H-->>G: 준비 완료 (또는 실패한 이유)
-    G->>S: Unlock(id)
     G->>X: runc start
-    G->>S: 레코드 저장 (RUNNING, pid)
+    G->>S: 레코드 저장 (RUNNING, pid), Unlock(id)
     Note over G: ID를 출력하고 끝난다
     H->>H: 출력을 container.log에 기록
     H->>H: Wait(pid) → 종료 코드 7

@@ -25,6 +25,7 @@ import (
 	"github.com/oyt2020/gocker/pkg/oci"
 	"github.com/oyt2020/gocker/pkg/reaper"
 	"github.com/oyt2020/gocker/pkg/runc"
+	"github.com/oyt2020/gocker/pkg/shim"
 	"github.com/oyt2020/gocker/pkg/store"
 )
 
@@ -2135,15 +2136,17 @@ func TestDelete_AutoRemoveContainer(t *testing.T) {
 }
 
 // run -d --rm에서 시작에 실패하면 gocker가 바로 치운다. 남아 있던 shim도 조용히 끝난다.
+// shim이 끝나려면 컨테이너 잠금이 필요하므로, 잠금을 쥔 채 shim을 기다리면 안 된다.
 func TestRun_DetachWithRemoveStartFailure(t *testing.T) {
 	e := liveShimEnv(t, nil)
+	e.rt.(*runcRuntime).shimRemoveTimeout = time.Second
 	boom := errors.New("start failed")
 	e.runc.startErr = boom
 	time.AfterFunc(50*time.Millisecond, func() { e.shimReaper.release(137) }) // runc delete -f로 죽은 프로세스
 
 	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: true}, Detach: true})
-	if !errors.Is(err, boom) {
-		t.Fatalf("run error = %v, want the start failure", err)
+	if !errors.Is(err, boom) || strings.Contains(err.Error(), "in charge") {
+		t.Fatalf("run error = %v, want only the start failure", err)
 	}
 	if err := e.waitShim(t); err != nil {
 		t.Fatalf("shim: %v", err)
@@ -2301,6 +2304,211 @@ func TestDelete_ForegroundReturnsAfterRunFinishes(t *testing.T) {
 	e.assertNoTrace(t, id)
 	if res, err := wait(); err != nil || res.ExitCode != 137 {
 		t.Fatalf("run = %+v, %v; want exit code 137", res, err)
+	}
+}
+
+// afterFirstUnlock : 컨테이너 잠금이 처음 풀리는 순간에 after를 부르는 저장소. 그때 끼어든 다른 gocker 프로세스를 흉내 낸다.
+type afterFirstUnlock struct {
+	store.ContainerStore
+	after func()
+}
+
+func (s *afterFirstUnlock) Lock(id string) (func(), error) {
+	unlock, err := s.ContainerStore.Lock(id)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		unlock()
+		if f := s.after; f != nil {
+			s.after = nil
+			f()
+		}
+	}, nil
+}
+
+// run하는 도중에 다른 gocker가 같은 컨테이너를 start해도, 한쪽만 성공하고 실행 중인 컨테이너는 지워지지 않는다
+func TestRun_ConcurrentStartPreservesContainer(t *testing.T) {
+	for _, detach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			e.runc.keepRunning = true
+			ctx := context.Background()
+			var startErr error
+			e.rt.(*runcRuntime).store = &afterFirstUnlock{e.store, func() {
+				startErr = e.rt.Start(ctx, "box")
+			}}
+
+			res, runErr := e.rt.Run(ctx, RunOptions{Detach: detach, CreateOptions: CreateOptions{Name: "box"}})
+			meta, err := e.rt.Get(ctx, res.ID)
+			if err != nil || meta.State != StateRunning || !e.bundle.Exists(res.ID) || len(e.runc.deleted) != 0 {
+				t.Fatalf("Start=%v Run=%v Get=%v deleted=%v", startErr, runErr, err, e.runc.deleted)
+			}
+			if runErr != nil || startErr == nil || !strings.Contains(startErr.Error(), "already running") {
+				t.Fatalf("Run=%v Start=%v, want only Run to start the container", runErr, startErr)
+			}
+		})
+	}
+}
+
+// 실제로 동시에 실행해도 같다. 끼어드는 start는 컨테이너를 만드는 동안 시작해 잠금을 기다린다.
+func TestRun_RacingStartNeverRemovesContainer(t *testing.T) {
+	for i := range 20 {
+		e := newTestEnv(t)
+		e.runc.keepRunning = true
+		const id = "aabbccddeeff"
+		started := make(chan error, 1)
+		e.runc.onCreate = func() { go func() { started <- e.rt.Start(context.Background(), id) }() }
+
+		_, runErr := e.rt.Run(context.Background(), RunOptions{Detach: i%2 == 0, CreateOptions: CreateOptions{ID: id}})
+		startErr := <-started
+		if (runErr == nil) == (startErr == nil) {
+			t.Fatalf("Run=%v Start=%v, want exactly one to succeed", runErr, startErr)
+		}
+		if _, err := e.store.Get(id); err != nil || len(e.runc.deleted) != 0 {
+			t.Fatalf("started container was removed: Run=%v Start=%v Get=%v deleted=%v", runErr, startErr, err, e.runc.deleted)
+		}
+	}
+}
+
+// 시작하지 못한 컨테이너는 잠금을 풀기 전에 지운다. 기다리던 start는 지워질 컨테이너를 시작하지 않고 "찾을 수 없음"을 받는다.
+func TestRun_StartFailureCleansUpBeforeOthersCanStart(t *testing.T) {
+	for _, detach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			boom := errors.New("start failed")
+			e.runc.startErr = boom
+			const id = "aabbccddeeff"
+			var startErr error
+			impl := e.rt.(*runcRuntime)
+			impl.store = &afterFirstUnlock{e.store, func() {
+				startErr = impl.start(context.Background(), id) // ID는 이미 알고 있고 잠금만 기다리던 start
+			}}
+
+			_, err := e.rt.Run(context.Background(), RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id}})
+			if !errors.Is(err, boom) {
+				t.Fatalf("run error = %v, want the start failure", err)
+			}
+			if !errors.Is(startErr, store.ErrNotFound) {
+				t.Fatalf("start error = %v, want ErrNotFound", startErr)
+			}
+			if len(e.runc.deleted) != 1 {
+				t.Fatalf("deleted = %v, want one deletion", e.runc.deleted)
+			}
+			e.assertNoTrace(t, id)
+		})
+	}
+}
+
+// assertPanics : f에서 난 패닉을 복구한 호출자를 흉내 낸다. want로 패닉이 나지 않으면 테스트가 실패한다.
+func assertPanics(t *testing.T, want string, f func()) {
+	t.Helper()
+	defer func() {
+		if got := recover(); got != want {
+			t.Fatalf("recovered %v, want the panic %q", got, want)
+		}
+	}()
+	f()
+}
+
+// assertUnlocked : 컨테이너 잠금과 shim 잠금을 아무도 쥐고 있지 않은지 기다리지 않고 확인한다
+func (e *testEnv) assertUnlocked(t *testing.T, id string) {
+	t.Helper()
+	f, err := os.Open(filepath.Join(e.layout.StateDir(), id+".lock"))
+	if err == nil {
+		defer f.Close()
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			t.Errorf("container lock is still held: %v", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) { // 레코드가 없으면 잠금 파일도 풀 때 지워진다
+		t.Fatalf("open container lock: %v", err)
+	}
+
+	watcher, err := shim.Watch(e.layout.ShimLockPath(id))
+	if err != nil {
+		t.Fatalf("watch shim lock: %v", err)
+	}
+	defer watcher.Close()
+	if alive, err := watcher.Alive(); err != nil || alive {
+		t.Errorf("shim lock is still held: alive=%t, %v", alive, err)
+	}
+}
+
+// 만들거나 시작하다가 패닉이 나도 잠금을 푼다. 호출자가 복구하고 계속 실행되면 같은 컨테이너에 대한 다음 요청이 영영 기다리게 되기 때문이다.
+func TestRun_PanicReleasesLocks(t *testing.T) {
+	const id = "aabbccddeeff"
+	for _, detach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unpack/detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			rootfs := unpackFunc(func(string) error { panic("unpack") })
+			assertPanics(t, "unpack", func() {
+				_, _ = e.rt.Run(context.Background(), RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id, RootFS: rootfs}})
+			})
+			e.assertUnlocked(t, id)
+			if t.Failed() {
+				return
+			}
+			// 번들도 남지 않아 같은 ID를 다시 쓸 수 있다
+			e.assertNoTrace(t, id)
+			if _, err := e.rt.Create(context.Background(), CreateOptions{ID: id}); err != nil {
+				t.Errorf("create after the panic: %v", err)
+			}
+		})
+		t.Run(fmt.Sprintf("start/detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			e.runc.onStart = func() { panic("start") }
+			assertPanics(t, "start", func() {
+				_, _ = e.rt.Run(context.Background(), RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id}, Stdout: &bytes.Buffer{}})
+			})
+			e.assertUnlocked(t, id)
+			if t.Failed() {
+				return
+			}
+			// 포그라운드면 컨테이너의 출력을 옮기던 파이프도 닫혀 있다
+			if err := e.runc.write(logs.Stdout, "x"); !detach && !errors.Is(err, syscall.EPIPE) {
+				t.Errorf("write to the container output = %v, want EPIPE", err)
+			}
+			// 만들어진 컨테이너는 남지만, 다음 요청이 기다리지 않고 정리할 수 있다
+			if err := e.rt.Delete(context.Background(), id, true); err != nil {
+				t.Errorf("delete after the panic: %v", err)
+			}
+			e.assertNoTrace(t, id)
+		})
+	}
+}
+
+// panickingRunc : 신호를 보내거나 지울 때 패닉이 나는 runc.RuncClient
+type panickingRunc struct{ runc.RuncClient }
+
+func (panickingRunc) Kill(context.Context, string, string) error { panic("kill") }
+func (panickingRunc) Delete(context.Context, string, bool) error { panic("delete") }
+
+// stop이나 rm을 하다가 패닉이 나도 컨테이너 잠금을 푼다
+func TestEndContainer_PanicReleasesLock(t *testing.T) {
+	cases := map[string]func(rt ContainerRuntime, id string){
+		"kill":   func(rt ContainerRuntime, id string) { _ = rt.Stop(context.Background(), id, time.Second) },
+		"delete": func(rt ContainerRuntime, id string) { _ = rt.Delete(context.Background(), id, true) },
+	}
+	for want, end := range cases {
+		t.Run(want, func(t *testing.T) {
+			e := newTestEnv(t)
+			e.runc.keepRunning = true
+			id := e.runDetached(t)
+			impl := e.rt.(*runcRuntime)
+			impl.runcClient = panickingRunc{e.runc}
+
+			assertPanics(t, want, func() { end(e.rt, id) })
+			e.assertUnlocked(t, id)
+			if t.Failed() {
+				return
+			}
+			// 다음 요청이 기다리지 않고 정리할 수 있다
+			impl.runcClient = e.runc
+			if err := e.rt.Delete(context.Background(), id, true); err != nil {
+				t.Errorf("delete after the panic: %v", err)
+			}
+			e.assertNoTrace(t, id)
+		})
 	}
 }
 
