@@ -131,6 +131,7 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 run_case "포그라운드 컨테이너 stop" $GOCKER stop -t 1 e2e-sig
+expect_eq "포그라운드 컨테이너도 stop이 반환하면 종료 코드가 기록되어 있음" 137 "$(exit_of e2e-sig)"
 wait $SIG_JOB
 SIG_RC=$?
 n=$((n + 1))
@@ -142,6 +143,19 @@ else
   FAILED+=("run 시그널 종료 코드  ->  exit=$SIG_RC, 기대=137")
 fi
 run_case "포그라운드 컨테이너 rm" $GOCKER rm e2e-sig
+
+# 포그라운드 --rm 컨테이너를 밖에서 stop: run이 컨테이너를 지운 뒤에 stop이 반환한다. 그래서 같은 이름을 곧바로 다시 쓸 수 있다.
+$GOCKER run --rm --name e2e-fgrm $ALPINE sleep 300 >"$TMP/fgrm.log" 2>&1 &
+FGRM_JOB=$!
+for _ in $(seq 1 50); do
+  $GOCKER ps | grep -q e2e-fgrm && break
+  sleep 0.1
+done
+run_case "포그라운드 --rm 컨테이너 stop" $GOCKER stop -t 1 e2e-fgrm
+run_case "stop이 반환하면 이미 삭제되어 같은 이름을 다시 쓸 수 있음" $GOCKER create --name e2e-fgrm $ALPINE true
+run_case "다시 만든 컨테이너 rm" $GOCKER rm e2e-fgrm
+wait $FGRM_JOB
+expect_eq "stop으로 끝난 run --rm의 종료 코드" 137 "$?"
 
 # --- 6. 이미 스스로 종료한 컨테이너 stop (신호 없이 성공해야 한다) → rm ---
 run_case "run -d (즉시 종료)" $GOCKER run -d $ALPINE true

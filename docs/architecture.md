@@ -67,7 +67,7 @@ flowchart TD
 | [runtime.go](../pkg/runtime/runtime.go) | 인터페이스, `Create`, `start`, `remove`, `get`, `observe`, `List` |
 | [run.go](../pkg/runtime/run.go) | `Run`, 종료 대기, 취소 시 종료 절차, 종료 코드 기록 |
 | [stop.go](../pkg/runtime/stop.go) | `stop`과 종료 확인 보조 함수 |
-| [shim.go](../pkg/runtime/shim.go) | shim 프로세스의 본체(`Shim`), `stop`과 `rm`이 shim을 기다리는 규칙 |
+| [shim.go](../pkg/runtime/shim.go) | shim 프로세스의 본체(`Shim`), `stop`과 `rm`이 컨테이너를 맡은 프로세스를 기다리는 규칙 |
 | [output.go](../pkg/runtime/output.go) | 컨테이너의 출력(가상 터미널이나 파이프)을 끝날 때까지 읽어 옮긴다. 포그라운드 `run`과 shim이 함께 쓴다 |
 | [terminal.go](../pkg/runtime/terminal.go) | 사용자의 키 입력과 터미널 크기를 컨테이너의 가상 터미널로 보낸다. 포그라운드 `run`과 `attach`가 함께 쓴다 |
 | [logs.go](../pkg/runtime/logs.go) | `Logs`. 로그를 보여 주고, 컨테이너가 끝날 때까지 따라간다 |
@@ -120,7 +120,7 @@ containerd 클라이언트는 `version`, `exec`를 호출할 때만 연결한다
     ├── container.log          백그라운드 컨테이너의 출력. 줄마다 시각과 출처가 붙는다 (CRI 로그 형식)
     ├── runc.log               runc 자체의 진단 로그
     ├── shim.log               shim의 에러 로그 (문제가 없으면 비어 있다)
-    ├── shim.lock              shim이 살아 있는 동안 쥐고 있는 잠금
+    ├── shim.lock              컨테이너를 맡은 프로세스(shim 또는 포그라운드 run)가 할 일을 마칠 때까지 쥐는 잠금
     └── attach.sock            gocker attach가 접속하는 유닉스 소켓 (shim이 살아 있는 동안만 존재)
 
 /run/runc/<id>/                ← runc 소유 (tmpfs, 재부팅하면 비워진다)
@@ -148,6 +148,7 @@ sequenceDiagram
     R->>P: Adopt() (child subreaper 지정)
     R->>S: Lock(id), 레코드 저장 (CREATED)
     R->>B: 번들 생성, rootfs 해제, config.json 저장
+    R->>R: shim.lock 잡기
     R->>X: runc create
     Note over X: runc create가 끝나면 init 프로세스는<br/>고아가 되어 gocker에 입양된다
     R->>X: runc start
@@ -155,6 +156,7 @@ sequenceDiagram
     R->>P: Wait(pid)
     P-->>R: 종료 코드 3
     R->>S: 레코드 저장 (STOPPED, exitCode 3)
+    Note over R: --rm이면 컨테이너를 삭제한다.<br/>그다음 shim.lock을 푼다
     R-->>C: RunResult{ExitCode: 3}
     C-->>U: 프로세스 종료 코드 3
 ```
@@ -163,7 +165,7 @@ sequenceDiagram
 
 | 실행 방식 | 달라지는 점 |
 |---|---|
-| `run --rm` | 반환 직전에 컨테이너를 삭제한다 (runc → 번들 → 레코드) |
+| `run --rm` | 종료 코드를 기록한 뒤 컨테이너를 삭제한다 (runc → 번들 → 레코드) |
 | `run -t` | 콘솔 소켓으로 PTY master를 받아 컨테이너가 끝날 때까지 쥐고 있는다. 입력과 출력을 복사하는 고루틴이 master와 터미널을 잇는다. `runc start` 전에 크기를 사용자의 터미널에 맞추고, 창 크기가 바뀔 때마다 따라간다 |
 | `run -d` | `Adopt`, `runc create`, `Wait`를 shim이 한다. gocker는 시작 후 ID를 출력하고 바로 반환한다 (아래 그림) |
 | `run -d --rm` | 종료 코드를 기록한 뒤 shim이 컨테이너를 삭제한다 |

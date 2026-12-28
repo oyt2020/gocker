@@ -9,13 +9,15 @@ import (
 	"time"
 )
 
-// watchInterval shim이 끝났는지 확인하는 주기
+// watchInterval 잠금이 풀렸는지 확인하는 주기
 const watchInterval = 10 * time.Millisecond
 
 // shim이 살아 있는지는 PID가 아니라 파일 잠금(flock)으로 확인한다. PID는 재사용될 수 있지만, 잠금은 프로세스가 어떻게 끝나든
 // 커널이 풀어 주므로 강제로 죽은 shim과 재부팅까지 정확히 구분된다.
+//
+// 포그라운드 run은 shim이 할 일을 직접 하므로 같은 잠금을 쥔다. 그래서 기다리는 쪽은 둘 중 누가 컨테이너를 맡았는지 구분하지 않는다.
 
-// Hold : shim이 살아 있다는 표시로 path의 잠금을 잡는다. shim이 할 일을 모두 마칠 때까지 쥐고 있어야 한다.
+// Hold : 컨테이너를 맡고 있다는 표시로 path의 잠금을 잡는다. 종료 코드 기록과 삭제(--rm)를 모두 마칠 때까지 쥐고 있어야 한다.
 func Hold(path string) (release func(), err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -23,18 +25,18 @@ func Hold(path string) (release func(), err error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("another shim is already running for this container: %w", err)
+		return nil, fmt.Errorf("another process is already in charge of this container: %w", err)
 	}
 	return func() { _ = f.Close() }, nil // 닫으면 잠금도 풀린다
 }
 
-// Watcher : 컨테이너를 맡은 shim이 끝나기를 기다린다
+// Watcher : 컨테이너를 맡은 프로세스(shim 또는 포그라운드 run)가 할 일을 마치기를 기다린다
 type Watcher struct {
-	lock *os.File // nil이면 기다릴 shim이 없다
+	lock *os.File // nil이면 기다릴 프로세스가 없다
 }
 
 // Watch : path의 잠금을 지켜보는 Watcher 생성. 기다리는 사이에 번들이 지워질 수 있으므로 파일을 미리 열어 둔다.
-// 파일이 없으면(포그라운드 run, shim이 생기기 전에 만든 컨테이너) 기다릴 shim이 없는 것이고 에러가 아니다.
+// 파일이 없으면(만들다 만 컨테이너, 이 잠금이 없던 버전으로 실행한 컨테이너) 기다릴 프로세스가 없는 것이고 에러가 아니다.
 func Watch(path string) (*Watcher, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -46,7 +48,7 @@ func Watch(path string) (*Watcher, error) {
 	return &Watcher{lock: f}, nil
 }
 
-// Alive : shim이 아직 살아 있는지 확인한다. 기다리지 않는다.
+// Alive : 맡은 프로세스에 할 일이 남아 있는지 확인한다. 기다리지 않는다.
 func (w *Watcher) Alive() (bool, error) {
 	if w.lock == nil {
 		return false, nil
@@ -66,7 +68,7 @@ func (w *Watcher) Alive() (bool, error) {
 	}
 }
 
-// Wait : shim이 끝날 때까지 최대 timeout 동안 기다린다. shim이 없거나 이미 끝났으면 바로 반환한다.
+// Wait : 맡은 프로세스가 할 일을 마칠 때까지 최대 timeout 동안 기다린다. 그런 프로세스가 없거나 이미 마쳤으면 바로 반환한다.
 func (w *Watcher) Wait(ctx context.Context, timeout time.Duration) error {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
@@ -81,7 +83,7 @@ func (w *Watcher) Wait(ctx context.Context, timeout time.Duration) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			return fmt.Errorf("shim is still running after %s", timeout)
+			return fmt.Errorf("still not done after %s", timeout)
 		case <-ticker.C:
 		}
 	}

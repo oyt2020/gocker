@@ -25,7 +25,7 @@ const (
 // (ctx 취소/만료, runc 조회 실패, 신호 전송 실패, SIGKILL 이후에도 살아 있음)는 모두 에러를 반환하고
 // 레코드를 건드리지 않는다. 이때 신호가 이미 전달되었을 수 있지만, 실제 상태는 다음 조회에서 runc 관측으로 반영된다.
 //
-// 종료 코드는 stop이 아니라 컨테이너의 부모(shim 또는 포그라운드 run)가 기록한다. shim이 있으면 기록을 마칠 때까지 기다린 뒤
+// 종료 코드는 stop이 아니라 컨테이너의 부모(shim 또는 포그라운드 run)가 기록한다. 기록을 마칠 때까지 기다린 뒤
 // 반환하므로(endContainer), stop 직후에 종료 코드를 읽을 수 있다.
 func (r *runcRuntime) stop(ctx context.Context, id string, timeout time.Duration) error {
 	return r.endContainer(ctx, id, func() error { return r.stopLocked(ctx, id, timeout) })

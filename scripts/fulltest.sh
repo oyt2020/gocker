@@ -35,6 +35,18 @@ stop43(){ # SIGTERM을 받으면 43으로 끝나는 컨테이너를 stop하고, 
   until clog "$id" | grep -q READY; do sleep 0.02; done
   $G stop -t 10 "$id" >/dev/null && eq "$(ec "$id")" 43
 }
+fgrun(){ # fgrun <이름> [run 옵션...] : 다른 터미널의 포그라운드 run. 컨테이너가 SIGTERM을 받으면 43으로 끝날 준비가 될 때까지 기다린다. gocker의 PID는 FG, 컨테이너 ID는 FGID
+  local n=$1; shift
+  $G run --name "$n" "$@" alpine sh -c 'trap "exit 43" TERM; echo READY; while :; do sleep 0.05; done' >"$OUT/$n.out" 2>&1 </dev/null & FG=$!
+  until grep -q READY "$OUT/$n.out" && FGID=$(idof "$n") && [ "$(st "$FGID")" = RUNNING ]; do sleep 0.02; done
+}
+fgend() { wait "$FG"; eq "$?" "$1"; }                                   # 포그라운드 run의 종료 코드
+fgstop43(){ fgrun "r-fgstop-$BASHPID"; $G stop -t 10 "$FGID" >/dev/null && eq "$(ec "$FGID")" 43 && fgend 43; }
+fgautostop(){ # stop이 반환하면 이미 지워져 있어 같은 이름을 곧바로 다시 쓸 수 있어야 한다
+  local n=a-fgstop-$BASHPID; fgrun "$n" --rm
+  $G stop -t 10 "$FGID" >/dev/null && gone "$FGID" && $G create --name "$n" alpine >/dev/null && fgend 43
+}
+fgautokill(){ fgrun "a-fgkill-$BASHPID" --rm; $G rm -f "$FGID" >/dev/null && gone "$FGID" && fgend 137; }
 hup43(){ # 포그라운드 run의 프로세스 그룹에 SIGHUP을 연달아 보낸다 (sudo와 셸이 창이 닫힐 때 하는 일)
   local n=r-hup-$BASHPID p rc
   setsid $G run --rm --name "$n" alpine sh -c 'trap "exit 43" TERM; echo READY; while :; do sleep 0.05; done' >"$OUT/$n.out" 2>&1 & p=$!
@@ -348,6 +360,11 @@ for _ in $(seq 1 50); do [ "$(obs "$(idof r-fg)")" = RUNNING ] && break; sleep 0
 t R39 $S "포그라운드로 실행 중인 컨테이너를 다른 터미널에서 stop" 0 '' '$G stop -t 1 r-fg'
 wait $FG_JOB; FG_RC=$?
 t R40 $S "stop 당한 포그라운드 run 은 137 로 종료하고 종료 코드 기록" 0 '' 'eq "$FG_RC" 137 && eq "$(ec $(idof r-fg))" 137'
+t R65 $S "포그라운드 컨테이너도 stop 직후 종료 코드를 읽을 수 있음 (20번, 4개씩 동시에)" 0 '' 'par 20 fgstop43'
+# 받는 쪽이 읽지 않으면 gocker run은 남은 출력을 옮기지 못하고 기다린다. stop은 그것까지 기다리지 않는다
+t R66 $S "-t --rm: 출력을 받는 쪽이 멈춰 있어도 stop이 반환하면 지워져 있음" 0 '' '$G run -t --rm --name r-stuck alpine yes | sleep 6 & until [ "$(obs "$(idof r-stuck)")" = RUNNING ]; do sleep 0.05; done; sleep 0.5; id=$(idof r-stuck); timeout 4 $G stop -t 1 $id && gone $id; rc=$?; wait; exit $rc'
+# SIGSTOP은 Ctrl+Z로 멈춘 것과 같다
+t R67 $S "gocker run이 멈춰 있으면 stop은 5초 뒤 에러로 알리고, 다시 움직이면 종료 코드 기록" 0 'has not finished' 'fgrun r-frozen; kill -STOP $FG; ! $G stop -t 1 $FGID && eq "$(obs $FGID)" STOPPED && eq "$(ec $FGID)" none; rc=$?; kill -CONT $FG; fgend 43 && eq "$(ec $FGID)" 43 && exit $rc'
 clean
 
 ############################################################ stop
@@ -513,6 +530,8 @@ SNAP=$(snap)
 t A06 $S "시작하지 못하면 흔적 없음"                     0 '' '! $G run -d --rm alpine /no/such/binary && eq "$(snap)" "$SNAP"'
 t A07 $S "shim이 강제로 죽으면 지워지지 않고, rm으로 지울 수 있음" 0 '' 'id=$($G run -d --rm alpine sleep 1) && kill -KILL $(shimof $id) && sleep 1.5 && eq "$(obs $id)" STOPPED && $G rm $id && gone $id'
 t A08 $S "systemd가 shim의 cgroup을 정리해도 끝까지 지움 (12번)" 0 '' 'par 12 autoscope'
+t A09 $S "포그라운드 run --rm 도 stop이 반환하면 이미 지워져 있음 (12번, 4개씩 동시에)" 0 '' 'par 12 fgautostop'
+t A10 $S "포그라운드 run --rm 도 다른 터미널에서 rm -f 됨 (12번, 4개씩 동시에)" 0 '' 'par 12 fgautokill'
 clean
 
 ############################################################ logs

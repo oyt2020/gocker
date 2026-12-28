@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2082,6 +2083,178 @@ func TestRun_DetachWithRemoveStartFailure(t *testing.T) {
 		t.Fatalf("shim: %v", err)
 	}
 	e.assertNoTrace(t, res.ID)
+}
+
+// foregroundEnv : 포그라운드 run이 컨테이너가 끝나기를 기다리는 환경. 컨테이너는 start 후 실행 중으로 남고,
+// 신호로 끝나면 run은 그것을 100ms 늦게 알아채 exitCode를 받는다.
+func foregroundEnv(t *testing.T, exitCode int) *testEnv {
+	t.Helper()
+	e := newTestEnv(t)
+	impl := e.rt.(*runcRuntime)
+	impl.stopPollInterval = 5 * time.Millisecond
+	impl.killWaitTimeout = 100 * time.Millisecond
+	e.runc.keepRunning = true
+	e.reaper.keepRunning()
+	e.runc.onStopped = func(string) {
+		time.AfterFunc(100*time.Millisecond, func() { e.reaper.release(exitCode) })
+	}
+	return e
+}
+
+// runForeground : 다른 터미널에서 실행 중인 포그라운드 run. 컨테이너가 실행 중이 되면 반환한다. wait는 run이 반환한 값을 기다려 돌려준다.
+func (e *testEnv) runForeground(t *testing.T, opts RunOptions) (id string, wait func() (RunResult, error)) {
+	t.Helper()
+	opts.ID = "aabbccddeeff"
+	var res RunResult
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		res, err = e.rt.Run(context.Background(), opts)
+	}()
+	t.Cleanup(func() { // 임시 디렉터리가 지워지기 전에 run이 마지막 기록을 마치게 한다
+		e.reaper.release(0)
+		<-done
+	})
+	wait = func() (RunResult, error) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("run did not return")
+		}
+		return res, err
+	}
+
+	for begin := time.Now(); time.Since(begin) < 5*time.Second; time.Sleep(time.Millisecond) {
+		if meta, err := e.store.Get(opts.ID); err == nil && meta.State == StateRunning {
+			return opts.ID, wait
+		}
+	}
+	t.Fatalf("the container did not start")
+	return "", nil
+}
+
+// 포그라운드 run도 shim과 같은 잠금을 쥔다. 그래서 다른 터미널의 stop은 종료 코드가 기록된 뒤에 반환한다.
+func TestStop_ForegroundReturnsAfterExitCodeIsRecorded(t *testing.T) {
+	e := foregroundEnv(t, 143)
+	id, wait := e.runForeground(t, RunOptions{})
+
+	if err := e.rt.Stop(context.Background(), id, time.Second); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	e.assertExitCode(t, id, 143)
+	if res, err := wait(); err != nil || res.ExitCode != 143 {
+		t.Fatalf("run = %+v, %v; want exit code 143", res, err)
+	}
+}
+
+// slowRemoval : 컨테이너를 지우는 데 시간이 걸리는 저장소 (파일이 많은 이미지)
+type slowRemoval struct{ store.ContainerStore }
+
+func (s slowRemoval) Delete(id string) error {
+	time.Sleep(100 * time.Millisecond)
+	return s.ContainerStore.Delete(id)
+}
+
+// --rm이면 지워진 뒤에 반환한다. 지우는 데 오래 걸릴 수 있으므로 보통의 제한 시간보다 더 기다린다.
+func TestStop_ForegroundAutoRemoveReturnsAfterRemoval(t *testing.T) {
+	e := foregroundEnv(t, 143)
+	impl := e.rt.(*runcRuntime)
+	impl.shimExitTimeout = 20 * time.Millisecond
+	impl.store = slowRemoval{e.store}
+	id, wait := e.runForeground(t, RunOptions{CreateOptions: CreateOptions{AutoRemove: true}})
+
+	if err := e.rt.Stop(context.Background(), id, time.Second); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	e.assertNoTrace(t, id)
+	if res, err := wait(); err != nil || res.ExitCode != 143 {
+		t.Fatalf("run = %+v, %v; want exit code 143", res, err)
+	}
+}
+
+// 출력을 받는 쪽이 멈춰 있어도(예: 넘기지 않은 less) stop은 기다리지 않는다. 지우는 일은 이미 끝나 있다.
+func TestStop_DoesNotWaitForForegroundOutput(t *testing.T) {
+	e := foregroundEnv(t, 143)
+	e.rt.(*runcRuntime).shimRemoveTimeout = 2 * time.Second
+	e.runc.output = "hello from pty\r\n"
+	unblock := make(chan struct{})
+	stuck := writerFunc(func(p []byte) (int, error) {
+		<-unblock
+		return len(p), nil
+	})
+	id, wait := e.runForeground(t, RunOptions{CreateOptions: CreateOptions{Terminal: true, AutoRemove: true}, Stdout: stuck})
+
+	err := e.rt.Stop(context.Background(), id, time.Second)
+	close(unblock)
+	if err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	e.assertNoTrace(t, id)
+	if res, err := wait(); err != nil || res.ExitCode != 143 {
+		t.Fatalf("run = %+v, %v; want exit code 143", res, err)
+	}
+}
+
+// run이 할 일을 마치지 못하면(예: Ctrl+Z로 멈춤) 무한정 기다리지 않고 알린다. 컨테이너가 중지된 사실은 기록되어 있다.
+func TestStop_StuckForegroundRunIsReported(t *testing.T) {
+	e := foregroundEnv(t, 0)
+	e.rt.(*runcRuntime).shimExitTimeout = 50 * time.Millisecond
+	e.runc.onStopped = nil // run이 컨테이너의 종료를 알아채지 못한다
+	id, wait := e.runForeground(t, RunOptions{})
+
+	if err := e.rt.Stop(context.Background(), id, time.Second); err == nil {
+		t.Fatalf("expected an error when the foreground run does not finish")
+	}
+	e.assertStored(t, id, StateStopped)
+
+	e.reaper.release(143) // 다시 움직이면 남은 일을 마친다
+	if res, err := wait(); err != nil || res.ExitCode != 143 {
+		t.Fatalf("run = %+v, %v; want exit code 143", res, err)
+	}
+	e.assertExitCode(t, id, 143)
+}
+
+// rm -f도 run이 할 일을 마친 뒤에 반환한다. 늦게 깨어난 run이 잠금 파일을 되살리지 않는다.
+func TestDelete_ForegroundReturnsAfterRunFinishes(t *testing.T) {
+	e := foregroundEnv(t, 0)
+	id, wait := e.runForeground(t, RunOptions{})
+	var ended atomic.Bool
+	time.AfterFunc(100*time.Millisecond, func() { // runc delete -f로 죽은 프로세스
+		ended.Store(true)
+		e.reaper.release(137)
+	})
+
+	if err := e.rt.Delete(context.Background(), id, true); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if !ended.Load() {
+		t.Fatalf("Delete returned while the foreground run was still in charge of the container")
+	}
+	e.assertNoTrace(t, id)
+	if res, err := wait(); err != nil || res.ExitCode != 137 {
+		t.Fatalf("run = %+v, %v; want exit code 137", res, err)
+	}
+}
+
+// 시작하지 못하면 run이 직접 치운다. 이때 자기가 쥔 잠금이 풀리기를 기다리면 안 된다.
+func TestRun_ForegroundStartFailureDoesNotWaitForItself(t *testing.T) {
+	for _, autoRemove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rm=%t", autoRemove), func(t *testing.T) {
+			e := newTestEnv(t)
+			impl := e.rt.(*runcRuntime)
+			impl.shimExitTimeout, impl.shimRemoveTimeout = 20*time.Millisecond, 20*time.Millisecond
+			boom := errors.New("start failed")
+			e.runc.startErr = boom
+
+			res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: autoRemove}})
+			if !errors.Is(err, boom) || strings.Contains(err.Error(), "in charge") {
+				t.Fatalf("run error = %v, want only the start failure", err)
+			}
+			e.assertNoTrace(t, res.ID)
+		})
+	}
 }
 
 // logs -f: 새 출력을 이어서 보여 주다가, 컨테이너가 끝나면 마지막 출력까지 보여 주고 반환한다
