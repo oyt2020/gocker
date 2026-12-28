@@ -77,7 +77,7 @@ func (m *bundleManager) openContainersRoot(createIfMissing bool) (*os.Root, erro
 	return os.OpenRoot(cDir)
 }
 
-// Create : bundle 디렉터리를 만들고 RootFS를 푼다. 실패하거나 ctx가 취소되면 만든 디렉터리를 지운다.
+// Create : bundle 디렉터리를 만들고 RootFS를 푼다. 실패하거나 ctx가 취소되거나 패닉이 나면 만든 디렉터리를 지운다.
 // rootfs가 nil이면 빈 rootfs 디렉터리만 만든다.
 func (m *bundleManager) Create(ctx context.Context, id string, rootfs RootFSSource) (*Bundle, error) {
 	b, err := m.bundleFor(id)
@@ -99,13 +99,18 @@ func (m *bundleManager) Create(ctx context.Context, id string, rootfs RootFSSour
 		return nil, fmt.Errorf("create bundle rootfs dir: %w", err)
 	}
 
+	unpacked := false
+	defer func() {
+		if !unpacked {
+			_ = root.RemoveAll(id) // root 핸들을 통해 안전하게 롤백
+		}
+	}()
 	if rootfs != nil {
 		if err := rootfs.Unpack(ctx, b.RootFS); err != nil {
-			_ = root.RemoveAll(id) // 실패 시 root 핸들을 통해 안전하게 롤백
 			return nil, fmt.Errorf("unpack rootfs: %w", err)
 		}
 	}
-
+	unpacked = true
 	return b, nil
 }
 
