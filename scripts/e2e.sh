@@ -2,7 +2,7 @@
 # Gocker 런타임 라이프사이클 E2E 테스트 (root 권한 필요)
 # 실패해도 중단하지 않고 끝까지 실행한 뒤, 실패한 명령어 목록만 모아서 출력한다. (set -e 사용 안 함)
 set -u
-. "$(dirname "$0")/isolate.sh"   # 호스트에 있던 컨테이너와 분리한다
+. "$(dirname "$0")/isolate.sh" || exit 1   # 호스트에 있던 컨테이너와 분리한다
 
 GOCKER="${GOCKER:-./gocker}"
 # 테스트에 쓸 alpine 이미지. 익명 다운로드 횟수 제한이 엄격한 Docker Hub 대신 AWS의 공개 미러를 쓴다.

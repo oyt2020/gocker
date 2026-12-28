@@ -5,7 +5,7 @@
 # 처음에는 이미지 약 1.6GB를 내려받는다. 받은 이미지는 지우지 않으므로 다시 실행하면 빠르다.
 # 호스트에 있던 컨테이너는 건드리지 않는다 (isolate.sh).
 set -u
-. "$(dirname "$0")/isolate.sh"
+. "$(dirname "$0")/isolate.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 
 G="${GOCKER:-./gocker}"

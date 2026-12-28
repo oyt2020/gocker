@@ -4,19 +4,13 @@
 # 필요한 것: root, runc, jq, script(1), 네트워크, assets/alpine-minirootfs.tar.gz. 약 15초 걸린다.
 # 이 스크립트도 분리되어 있어서, 여기서 말하는 "호스트"는 진짜 호스트가 아니라 이 스크립트의 네임스페이스다.
 set -u
-. "$(dirname "$0")/isolate.sh"
+. "$(dirname "$0")/isolate.sh" || exit 1
 cd "$(dirname "$0")/.." || exit 1
 
 G=./gocker
 ARCHIVE=assets/alpine-minirootfs.tar.gz
 TMP=$(mktemp -d)
-# 이 스크립트가 중단되면 안쪽 스크립트들도 멈추고 스스로 치울 때까지 기다린다
-stop_inner() {
-  trap "" INT TERM HUP
-  pkill -TERM --ns $$ --nslist mnt -x timeout
-  while pgrep --ns $$ --nslist mnt -x timeout >/dev/null; do sleep 0.1; done
-}
-trap 'stop_inner; isolate_cleanup; rm -rf "$TMP"' EXIT
+trap 'isolate_stop_inner; isolate_cleanup; rm -rf "$TMP"' EXIT
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "PASS  $1"; else echo "FAIL  $1 (got '$2', want '$3')"; fail=1; fi; }
 
@@ -33,8 +27,9 @@ BEFORE=$(state); DIRS=$(dirs); SHIMS=$(shims)
 check "준비: 컨테이너 두 개가 실행 중" "$(echo "$BEFORE" | grep -ciE 'running')" 3   # gocker 목록에 하나, runc 목록에 둘
 
 # 세 스크립트를 동시에 시작하고, 첫 정리와 컨테이너 생성이 지난 뒤에 중단시킨다
+# --foreground: SIGTERM을 한 번만 보낸다. 거의 동시에 두 번 받으면 bash가 정리하지 못하고 끝날 때가 있다
 for s in e2e fulltest imagetest; do
-  { OUT="$TMP/$s" timeout -k 30 10 bash scripts/$s.sh >"$TMP/$s.log" 2>&1 </dev/null; echo $? >"$TMP/$s.rc"; } &
+  { OUT="$TMP/$s" timeout --foreground -k 30 10 bash scripts/$s.sh >"$TMP/$s.log" 2>&1 </dev/null; echo $? >"$TMP/$s.rc"; } &
 done
 wait
 # 124는 시간이 되어 중단된 것이다. 이미지를 받지 못하면 그 전에 끝까지 실행되고 끝날 수도 있다
