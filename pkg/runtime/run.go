@@ -91,7 +91,7 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	var proc containerProcess
 	release := func() {} // 컨테이너를 맡고 있다는 표시인 잠금을 푼다
 
-	// 반환할 때 등록과 반대 순서로 실행된다: 컨테이너를 지우고(--rm), 잠금을 풀고, 남은 출력을 옮긴다.
+	// 반환할 때 등록과 반대 순서로 실행된다: 컨테이너를 지우고(--rm. 시작한 뒤에 등록한다), 잠금을 풀고, 남은 출력을 옮긴다.
 	//   - 잠금이 풀리면 기다리던 stop과 rm이 반환한다 (endContainer). 그래서 지운 다음에 푼다.
 	//   - 출력은 맨 뒤에 옮긴다. 받는 쪽이 느리면(예: `| less`) 오래 걸릴 수 있는데, stop과 rm까지 기다리게 할 이유가 없다.
 	//     그래도 반환하기 전에는 모두 옮긴다. 그래서 호출자가 곧바로 자기 터미널의 raw 모드를 풀어도 컨테이너의 출력이 섞이지 않는다.
@@ -101,13 +101,6 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 		}
 	}()
 	defer func() { release() }()
-	if opts.AutoRemove && !opts.Detach { // detach면 컨테이너가 끝날 때 shim이 지운다
-		defer func() {
-			if cErr := r.cleanup(id, true); cErr != nil {
-				err = errors.Join(err, cErr)
-			}
-		}()
-	}
 
 	if opts.Detach {
 		_, err = r.Create(ctx, opts.CreateOptions)
@@ -132,6 +125,16 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	if opts.Detach {
 		result.ExitCode = 0
 		return result, nil
+	}
+
+	// --rm은 여기서 등록한다. 생성이 실패하면(예: 이미 있는 ID) 이 ID의 컨테이너는 Run이 만든 것이 아닐 수 있다.
+	// Run이 만든 것은 생성에 실패하면 create의 롤백이, 시작에 실패하면 위의 cleanup이 정리한다. detach면 컨테이너가 끝날 때 shim이 지운다.
+	if opts.AutoRemove {
+		defer func() {
+			if cErr := r.cleanup(id, true); cErr != nil {
+				err = errors.Join(err, cErr)
+			}
+		}()
 	}
 
 	exit := r.waitForExit(ctx, id, proc.pid, r.cancelStopTimeout)

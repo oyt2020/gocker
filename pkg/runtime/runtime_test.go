@@ -1339,6 +1339,72 @@ func TestCreate_RollbackFailureIsReportedAndKeepsRecord(t *testing.T) {
 	e.assertNoTrace(t, id)
 }
 
+// 이미 있는 ID로 run --rm을 하면 거부하고, 원래 있던 컨테이너는 --rm으로 지우지 않는다
+func TestRun_DuplicateIDWithAutoRemove(t *testing.T) {
+	e := newTestEnv(t)
+	e.runc.keepRunning = true
+	ctx := context.Background()
+	const id = "aabbccddeeff"
+
+	if _, err := e.rt.Create(ctx, CreateOptions{ID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.rt.Start(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := e.rt.Run(ctx, RunOptions{
+		CreateOptions: CreateOptions{ID: id, AutoRemove: true},
+	})
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("run error = %v, want a duplicate ID error", err)
+	}
+
+	meta, err := e.rt.Get(ctx, id)
+	if err != nil || meta.State != StateRunning || !e.bundle.Exists(id) || len(e.runc.deleted) != 0 {
+		t.Fatalf("existing container changed: meta=%+v err=%v deleted=%v", meta, err, e.runc.deleted)
+	}
+}
+
+// run --rm이 만든 컨테이너는 어디까지 진행했든 한 번만 정리한다. 정리가 실패해도 두 번 시도하거나 두 번 보고하지 않는다.
+func TestRun_AutoRemoveCleansUpOnce(t *testing.T) {
+	boom, busy := errors.New("boom"), errors.New("device or resource busy")
+	cases := map[string]struct {
+		setup   func(e *testEnv)
+		wantErr error
+	}{
+		"finished":       {func(e *testEnv) {}, nil},
+		"create failure": {func(e *testEnv) { e.runc.waitErr = boom }, boom}, // runc create는 성공하고 그 뒤 단계가 실패한다
+		"start failure":  {func(e *testEnv) { e.runc.startErr = boom }, boom},
+		"wait failure":   {func(e *testEnv) { e.reaper.waitErr = boom }, boom},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t)
+			tc.setup(e)
+			opts := RunOptions{CreateOptions: CreateOptions{Terminal: true, AutoRemove: true}}
+
+			res, err := e.rt.Run(context.Background(), opts)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("run error = %v, want %v", err, tc.wantErr)
+			}
+			if len(e.runc.deleted) != 1 || e.runc.deleted[0] != res.ID {
+				t.Fatalf("deleted = %v, want only %s", e.runc.deleted, res.ID)
+			}
+			e.assertNoTrace(t, res.ID)
+
+			e.runc.setDeleteErr(busy)
+			res, err = e.rt.Run(context.Background(), opts)
+			if (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) || !errors.Is(err, busy) || strings.Count(err.Error(), busy.Error()) != 1 {
+				t.Fatalf("run error = %v, want %v and a single cleanup failure", err, tc.wantErr)
+			}
+			if _, err := e.store.Get(res.ID); err != nil {
+				t.Fatalf("record must be kept when the cleanup fails: %v", err)
+			}
+		})
+	}
+}
+
 // --rm 정리가 실패하면 조용히 넘어가지 않고 에러로 드러낸다 (종료 코드는 그대로 전달)
 func TestRun_RemoveFailureIsReported(t *testing.T) {
 	e := newTestEnv(t)
