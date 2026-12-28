@@ -37,6 +37,12 @@ jobs:
       - name: Build
         run: go build -o gocker .
 
+      - name: Test isolation
+        run: sudo bash scripts/isolatetest.sh
+
+      - name: Test cleanup
+        run: sudo bash scripts/cleanuptest.sh
+
       # 3, 4. 라이프사이클 명령 순차 실행 (실패해도 끝까지 실행, 마지막에 실패 목록 출력)
       - name: Runtime lifecycle E2E
         run: sudo bash scripts/e2e.sh

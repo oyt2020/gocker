@@ -2,6 +2,7 @@
 # Gocker 런타임 라이프사이클 E2E 테스트 (root 권한 필요)
 # 실패해도 중단하지 않고 끝까지 실행한 뒤, 실패한 명령어 목록만 모아서 출력한다. (set -e 사용 안 함)
 set -u
+. "$(dirname "$0")/isolate.sh" || exit 1   # 호스트에 있던 컨테이너와 분리한다
 
 GOCKER="${GOCKER:-./gocker}"
 # 테스트에 쓸 alpine 이미지. 익명 다운로드 횟수 제한이 엄격한 Docker Hub 대신 AWS의 공개 미러를 쓴다.
@@ -343,7 +344,7 @@ expect_eq "--rm 컨테이너는 attach가 끝나면 지워져 있음" "" "$($GOC
 expect_contains "run -t: 처음부터 터미널 크기가 같음" "^30 100" sh -c "$(press "run -t --rm $ALPINE stty size")"
 run_case "run -t --rm | head: 받는 쪽이 먼저 끝남" bash -c "$GOCKER run -t --rm $ALPINE yes | head -n 1"
 expect_eq "그래도 컨테이너가 남지 않음" "" "$($GOCKER ps -a -q)"
-expect_eq "남은 shim 없음" "" "$(pgrep -x gocker-shim)"
+expect_eq "남은 shim 없음" "" "$(pgrep --ns $$ --nslist mnt -x gocker-shim)"
 
 # --- 이미지 받기 → 목록 → 다시 받기 → 삭제 (네트워크 필요, containerd 불필요) ---
 # 익명 다운로드 횟수 제한이 있는 Docker Hub 대신 quay.io의 작은 이미지를 쓴다
