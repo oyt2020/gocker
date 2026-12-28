@@ -60,7 +60,7 @@ func TestWatcher_TimeoutAndCancel(t *testing.T) {
 	}
 }
 
-// 잠금 파일이 없거나(shim을 쓰지 않은 컨테이너) 아무도 쥐고 있지 않으면(이미 끝났거나 강제로 죽은 shim) 기다리지 않는다
+// 잠금 파일이 없거나(만들다 만 컨테이너) 아무도 쥐고 있지 않으면(이미 끝났거나 강제로 죽은 shim) 기다리지 않는다
 func TestWatcher_NoLiveShim(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shim.lock")
 	if err := watch(t, path).Wait(context.Background(), time.Millisecond); err != nil {

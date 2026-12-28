@@ -35,7 +35,7 @@ const (
 	// ShimLogFileName : shim 프로세스의 에러 로그 저장 파일 (문제가 없으면 비어 있다)
 	ShimLogFileName = "shim.log"
 
-	// ShimLockFileName : shim이 살아 있는 동안 잡고 있는 잠금 파일 (shim 패키지 참고)
+	// ShimLockFileName : 컨테이너를 맡은 프로세스(shim 또는 포그라운드 run)가 할 일을 마칠 때까지 잡고 있는 잠금 파일 (shim 패키지 참고)
 	ShimLockFileName = "shim.lock"
 
 	// AttachSocketFileName : `gocker attach`가 접속하는 shim의 유닉스 소켓 (attach 패키지 참고)

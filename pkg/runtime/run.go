@@ -10,6 +10,7 @@ import (
 
 	"github.com/moby/sys/signal"
 
+	"github.com/oyt2020/gocker/pkg/shim"
 	"github.com/oyt2020/gocker/pkg/store"
 )
 
@@ -86,33 +87,43 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 		}
 	}
 
+	// 포그라운드에서 이 프로세스가 맡는 컨테이너. detach면 shim이 맡으므로 비어 있다.
+	var proc containerProcess
+	release := func() {} // 컨테이너를 맡고 있다는 표시인 잠금을 푼다
+
+	// 반환할 때 등록과 반대 순서로 실행된다: 컨테이너를 지우고(--rm), 잠금을 풀고, 남은 출력을 옮긴다.
+	//   - 잠금이 풀리면 기다리던 stop과 rm이 반환한다 (endContainer). 그래서 지운 다음에 푼다.
+	//   - 출력은 맨 뒤에 옮긴다. 받는 쪽이 느리면(예: `| less`) 오래 걸릴 수 있는데, stop과 rm까지 기다리게 할 이유가 없다.
+	//     그래도 반환하기 전에는 모두 옮긴다. 그래서 호출자가 곧바로 자기 터미널의 raw 모드를 풀어도 컨테이너의 출력이 섞이지 않는다.
+	defer func() {
+		if cErr := proc.closeOutput(); cErr != nil {
+			err = errors.Join(err, cErr)
+		}
+	}()
+	defer func() { release() }()
 	if opts.AutoRemove && !opts.Detach { // detach면 컨테이너가 끝날 때 shim이 지운다
 		defer func() {
-			if cErr := r.cleanup(id); cErr != nil {
+			if cErr := r.cleanup(id, true); cErr != nil {
 				err = errors.Join(err, cErr)
 			}
 		}()
 	}
 
-	var proc containerProcess // detach면 shim이 맡으므로 비어 있다
 	if opts.Detach {
 		_, err = r.Create(ctx, opts.CreateOptions)
 	} else {
-		proc, err = r.createForeground(ctx, opts, stdin)
+		proc, release, err = r.createForeground(ctx, opts, stdin)
 	}
 	if err != nil {
 		return result, fmt.Errorf("create container: %w", err)
 	}
-
-	// 어느 경로로 반환하든 그 전에 출력을 모두 옮긴다. 그래서 호출자가 곧바로 자기 터미널의 raw 모드를 풀어도 컨테이너의 출력이 섞이지 않는다.
-	defer func() { _ = proc.closeOutput() }()
 	if proc.terminal != nil {
 		feedTerminal(proc.terminal, opts.Stdin, opts.TerminalSizes)
 	}
 
 	if err := r.start(ctx, id); err != nil {
 		err = fmt.Errorf("start container: %w", err)
-		if cErr := r.cleanup(id); cErr != nil {
+		if cErr := r.cleanup(id, !opts.Detach); cErr != nil {
 			err = errors.Join(err, cErr)
 		}
 		return result, err
@@ -128,14 +139,21 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 		return result, exit.err
 	}
 	result.ExitCode = exit.code
-	// 종료 코드를 먼저 기록한다. 남은 출력을 옮기는 일은 받는 쪽이 느리면(예: `| less`) 오래 걸릴 수 있다.
-	err = r.recordExit(id, exit)
-	return result, errors.Join(err, proc.closeOutput())
+	return result, r.recordExit(id, exit)
 }
 
 // createForeground : shim 없이 gocker가 직접 `runc create`를 실행해 컨테이너의 부모가 된다. 호출 전에 reaper.Adopt가 불려 있어야 한다.
-func (r *runcRuntime) createForeground(ctx context.Context, opts RunOptions, stdin *os.File) (proc containerProcess, err error) {
-	_, err = r.create(ctx, opts.CreateOptions, func() (err error) {
+//
+// shim처럼 컨테이너를 맡고 있다는 표시로 잠금을 쥔다. 호출자는 종료 코드를 기록하고 --rm이면 지운 다음 release로 푼다.
+// release는 실패했을 때도 부를 수 있다.
+func (r *runcRuntime) createForeground(ctx context.Context, opts RunOptions, stdin *os.File) (proc containerProcess, release func(), err error) {
+	release = func() {}
+	_, err = r.create(ctx, opts.CreateOptions, func() error {
+		held, err := shim.Hold(r.bundleMgr.Layout().ShimLockPath(opts.ID))
+		if err != nil {
+			return err
+		}
+		release = held
 		proc, err = r.runcCreate(ctx, opts.ID, processIO{
 			terminal: opts.Terminal,
 			stdin:    stdin,
@@ -144,7 +162,7 @@ func (r *runcRuntime) createForeground(ctx context.Context, opts RunOptions, std
 		})
 		return err
 	})
-	return proc, err
+	return proc, release, err
 }
 
 // containerExit 수거한 컨테이너 init 프로세스의 종료 상태
@@ -264,8 +282,13 @@ func (r *runcRuntime) recordExit(id string, exit containerExit) (err error) {
 
 // cleanup : 실패 경로 / --rm 에서 컨테이너를 강제 삭제한다. 이미 없으면(롤백 등으로 정리됨) 할 일이 없다.
 // 호출자의 ctx가 취소된 뒤에도 정리는 끝까지 해야 하므로 별도의 컨텍스트를 쓴다.
-func (r *runcRuntime) cleanup(id string) error {
-	err := r.remove(context.Background(), id, true)
+// own은 이 프로세스가 그 컨테이너를 맡고 있다는 뜻이다 (removeOwn).
+func (r *runcRuntime) cleanup(id string, own bool) error {
+	remove := r.remove
+	if own {
+		remove = r.removeOwn
+	}
+	err := remove(context.Background(), id, true)
 	if err == nil || errors.Is(err, store.ErrNotFound) {
 		return nil
 	}

@@ -70,8 +70,8 @@ type runcRuntime struct {
 	killWaitTimeout   time.Duration // SIGKILL 이후 프로세스가 실제로 사라지기를 기다리는 최대 시간
 	cancelStopTimeout time.Duration // 포그라운드 실행이 취소되었을 때 SIGTERM 이후 종료를 기다리는 시간
 	shimStopTimeout   time.Duration // shim이 종료 요청을 받았을 때 SIGTERM 이후 컨테이너의 종료를 기다리는 시간
-	shimExitTimeout   time.Duration // 컨테이너가 끝난 뒤 shim이 종료 코드를 기록하고 끝나기를 기다리는 최대 시간
-	shimRemoveTimeout time.Duration // shim이 컨테이너를 지우는 일까지 맡았을 때(AutoRemove) 기다리는 최대 시간
+	shimExitTimeout   time.Duration // 컨테이너가 끝난 뒤, 맡은 프로세스(shim 또는 포그라운드 run)가 종료 코드를 기록하고 할 일을 마치기를 기다리는 최대 시간
+	shimRemoveTimeout time.Duration // 맡은 프로세스가 컨테이너를 지우는 일까지 할 때(AutoRemove) 기다리는 최대 시간
 }
 
 // NewContainerRuntime : ContainerRuntime 생성 (nil 인자는 기본 구현 사용)
@@ -439,9 +439,19 @@ func (r *runcRuntime) initPid(id string) (int, error) {
 // 반대로 어느 단계든 "없어서"가 아닌 이유로 실패하면 거기서 멈추고 에러를 반환한다. 치우지 못한 리소스를 두고
 // 다음 단계로 넘어가면, 살아 있는 runc 컨테이너를 가리키던 번들과 레코드가 사라져 다시 정리할 수 없게 된다.
 //
-// 컨테이너를 맡은 shim이 있으면 끝날 때까지 기다린다 (endContainer).
+// 컨테이너를 맡은 프로세스(shim 또는 포그라운드 run)가 있으면 할 일을 마칠 때까지 기다린다 (endContainer).
 func (r *runcRuntime) remove(ctx context.Context, id string, force bool) error {
 	return r.endContainer(ctx, id, func() error { return r.removeLocked(ctx, id, force) })
+}
+
+// removeOwn : 이 프로세스가 맡은 컨테이너를 지운다. remove를 쓰면 맡은 프로세스, 즉 자기 자신을 기다리게 되므로 지우는 부분만 실행한다.
+func (r *runcRuntime) removeOwn(ctx context.Context, id string, force bool) error {
+	unlock, err := r.store.Lock(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return r.removeLocked(ctx, id, force)
 }
 
 func (r *runcRuntime) removeLocked(ctx context.Context, id string, force bool) error {

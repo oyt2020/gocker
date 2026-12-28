@@ -10,14 +10,13 @@ import (
 	"github.com/oyt2020/gocker/pkg/attach"
 	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/shim"
-	"github.com/oyt2020/gocker/pkg/store"
 )
 
 const (
-	// defaultShimExitTimeout 컨테이너가 끝난 뒤 shim이 끝나기를 기다리는 기본 시간.
-	// shim에 남은 일은 남은 출력을 옮기고 레코드를 한 번 쓰는 것뿐이므로 정상이라면 곧바로 끝난다.
+	// defaultShimExitTimeout 컨테이너가 끝난 뒤, 맡은 프로세스(shim 또는 포그라운드 run)가 할 일을 마치기를 기다리는 기본 시간.
+	// 남은 일은 레코드를 한 번 쓰는 것뿐이고 shim이면 남은 출력도 옮긴다. 정상이라면 곧바로 끝난다.
 	defaultShimExitTimeout = 5 * time.Second
-	// defaultShimRemoveTimeout shim이 컨테이너를 지우는 일까지 맡았을 때 기다리는 기본 시간. 파일이 많은 이미지는 지우는 데 오래 걸린다.
+	// defaultShimRemoveTimeout 맡은 프로세스가 컨테이너를 지우는 일까지 할 때 기다리는 기본 시간. 파일이 많은 이미지는 지우는 데 오래 걸린다.
 	defaultShimRemoveTimeout = time.Minute
 )
 
@@ -63,7 +62,7 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	err = proc.closeOutput()
 	err = errors.Join(r.recordExit(id, exit), err)
 	if meta.AutoRemove {
-		err = errors.Join(err, r.autoRemove(id))
+		err = errors.Join(err, r.cleanup(id, true))
 	}
 	// 할 일을 모두 마친 뒤에 알린다. 그래서 attach가 끝났을 때는 종료 코드가 기록되어 있고, --rm이면 컨테이너가 지워져 있다.
 	users.Finish(exit.code)
@@ -96,27 +95,11 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string, users *attach.S
 	return meta, proc, err
 }
 
-// autoRemove : 끝난 컨테이너를 shim이 직접 지운다 (--rm).
-// remove를 쓰면 컨테이너를 맡은 shim, 즉 자기 자신이 끝나기를 기다리게 되므로 지우는 부분만 실행한다.
-func (r *runcRuntime) autoRemove(id string) error {
-	unlock, err := r.store.Lock(id)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	// 그 사이에 사용자가 rm으로 먼저 지웠으면 할 일이 없다
-	if err := r.removeLocked(context.Background(), id, true); err != nil && !errors.Is(err, store.ErrNotFound) {
-		return fmt.Errorf("remove finished container: %w", err)
-	}
-	return nil
-}
-
-// endContainer : 컨테이너를 끝내거나 지우는 action을 컨테이너 잠금 안에서 실행하고, 성공하면 shim이 끝날 때까지 기다린다.
-// 반환한 뒤에는 종료 코드가 기록되어 있고(--rm으로 만들었으면 컨테이너가 지워져 있고), 컨테이너에 딸린 프로세스가 남아 있지 않다.
+// endContainer : 컨테이너를 끝내거나 지우는 action을 컨테이너 잠금 안에서 실행하고, 성공하면 컨테이너를 맡은 프로세스(shim 또는
+// 포그라운드 run)가 할 일을 마칠 때까지 기다린다. 반환한 뒤에는 종료 코드가 기록되어 있고, --rm으로 만들었으면 컨테이너가 지워져 있다.
 //
-// 컨테이너가 끝나면 shim도 컨테이너 잠금을 잡아 종료 코드를 기록한다. 그래서 반드시 잠금을 푼 뒤에 기다린다.
-// shim의 잠금 파일은 번들과 함께 지워지므로 action을 실행하기 전에 열어 둔다.
+// 컨테이너가 끝나면 맡은 프로세스도 컨테이너 잠금을 잡아 종료 코드를 기록한다. 그래서 반드시 잠금을 푼 뒤에 기다린다.
+// 맡은 프로세스가 쥔 잠금 파일은 번들과 함께 지워지므로 action을 실행하기 전에 열어 둔다.
 func (r *runcRuntime) endContainer(ctx context.Context, id string, action func() error) error {
 	unlock, err := r.store.Lock(id)
 	if err != nil {
@@ -140,7 +123,7 @@ func (r *runcRuntime) endContainer(ctx context.Context, id string, action func()
 		return err
 	}
 	if err := watcher.Wait(ctx, timeout); err != nil {
-		return fmt.Errorf("container %q has ended, but its shim has not: %w", id, err)
+		return fmt.Errorf("container %q has ended, but the gocker process in charge of it has not finished: %w", id, err)
 	}
 	return nil
 }
