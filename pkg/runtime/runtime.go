@@ -147,30 +147,34 @@ func (r *runcRuntime) Create(ctx context.Context, opts CreateOptions) (*Containe
 	}
 	opts.ID = id
 
-	return r.create(ctx, opts, func() error {
-		return r.shims.Launch(ctx, id, r.bundleMgr.Layout().ShimLogPath(id))
-	})
-}
-
-// create : 컨테이너를 CREATED 상태까지 만든다 (opts.ID는 이미 할당되어 있어야 한다).
-//
-// 마지막 단계인 `runc create`는 launch가 실행한다. 실행한 프로세스가 컨테이너의 부모가 되어 종료 코드를 받으므로,
-// 포그라운드 run은 gocker가 직접 하고(createForeground) 나머지는 shim에 맡긴다(Create).
-//
-// 순서는 "레코드 → 번들 → runc" 이고 롤백은 그 역순이다. 레코드를 가장 먼저 쓰기 때문에 도중에 프로세스가
-// 죽어도 컨테이너가 목록에 보이고 rm으로 정리할 수 있다 (Delete는 없는 번들/runc 컨테이너를 허용한다).
-// 전체 과정은 컨테이너 잠금으로 보호되므로, 만들어지는 중인 컨테이너에 대한 start/stop/rm은 완료까지 대기한다.
-//
-// 롤백 자체가 실패하면 그 에러도 함께 반환한다. 이때 롤백은 실패한 지점에서 멈추므로 레코드가 남고,
-// 남은 리소스는 rm으로 다시 정리할 수 있다.
-func (r *runcRuntime) create(ctx context.Context, opts CreateOptions, launch func() error) (meta *ContainerMetadata, err error) {
-	id := opts.ID
-
 	unlock, err := r.store.Lock(id)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	return r.createLocked(ctx, opts, r.launchShim(ctx, id))
+}
+
+// launchShim : shim을 띄워 컨테이너를 만들고 맡게 한다 (createLocked의 launch)
+func (r *runcRuntime) launchShim(ctx context.Context, id string) func() error {
+	return func() error {
+		return r.shims.Launch(ctx, id, r.bundleMgr.Layout().ShimLogPath(id))
+	}
+}
+
+// createLocked : 컨테이너를 CREATED 상태까지 만든다. opts.ID는 이미 할당되어 있어야 하고, 호출자가 그 컨테이너의 잠금을 쥐고 있어야 한다.
+//
+// 마지막 단계인 `runc create`는 launch가 실행한다. 실행한 프로세스가 컨테이너의 부모가 되어 종료 코드를 받으므로,
+// 포그라운드 run은 gocker가 직접 하고(createForeground) 나머지는 shim에 맡긴다(launchShim).
+//
+// 순서는 "레코드 → 번들 → runc" 이고 롤백은 그 역순이다. 레코드를 가장 먼저 쓰기 때문에 도중에 프로세스가
+// 죽어도 컨테이너가 목록에 보이고 rm으로 정리할 수 있다 (Delete는 없는 번들/runc 컨테이너를 허용한다).
+// 전체 과정은 컨테이너 잠금으로 보호되므로, 만들어지는 중인 컨테이너에 대한 start/stop/rm은 호출자가 잠금을 풀 때까지 대기한다.
+//
+// 롤백 자체가 실패하면 그 에러도 함께 반환한다. 이때 롤백은 실패한 지점에서 멈추므로 레코드가 남고,
+// 남은 리소스는 rm으로 다시 정리할 수 있다.
+func (r *runcRuntime) createLocked(ctx context.Context, opts CreateOptions, launch func() error) (meta *ContainerMetadata, err error) {
+	id := opts.ID
 
 	if _, err := r.store.Get(id); err == nil {
 		return nil, fmt.Errorf("container %q already exists", id)
@@ -263,7 +267,7 @@ func (p containerProcess) closeOutput() error {
 // runcCreate : 준비된 번들로 `runc create`를 실행한다. 이 함수를 부른 프로세스가 컨테이너의 부모가 되려면
 // 먼저 reaper.Adopt를 불러야 한다.
 //
-// 실패해도 runc 컨테이너가 남아 있을 수 있다 (master를 받지 못한 경우 등). 치우는 것은 create의 롤백이 맡는다.
+// 실패해도 runc 컨테이너가 남아 있을 수 있다 (master를 받지 못한 경우 등). 치우는 것은 createLocked의 롤백이 맡는다.
 func (r *runcRuntime) runcCreate(ctx context.Context, id string, pio processIO) (proc containerProcess, err error) {
 	defer func() {
 		if err == nil {
@@ -388,7 +392,10 @@ func (r *runcRuntime) start(ctx context.Context, id string) error {
 		return err
 	}
 	defer unlock()
+	return r.startLocked(ctx, id)
+}
 
+func (r *runcRuntime) startLocked(ctx context.Context, id string) error {
 	meta, err := r.get(ctx, id)
 	if err != nil {
 		return fmt.Errorf("get metadata: %w", err)

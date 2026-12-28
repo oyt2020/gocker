@@ -62,7 +62,7 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	err = proc.closeOutput()
 	err = errors.Join(r.recordExit(id, exit), err)
 	if meta.AutoRemove {
-		err = errors.Join(err, r.cleanup(id, true))
+		err = errors.Join(err, r.cleanup(id))
 	}
 	// 할 일을 모두 마친 뒤에 알린다. 그래서 attach가 끝났을 때는 종료 코드가 기록되어 있고, --rm이면 컨테이너가 지워져 있다.
 	users.Finish(exit.code)
@@ -99,31 +99,40 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string, users *attach.S
 // 포그라운드 run)가 할 일을 마칠 때까지 기다린다. 반환한 뒤에는 종료 코드가 기록되어 있고, --rm으로 만들었으면 컨테이너가 지워져 있다.
 //
 // 컨테이너가 끝나면 맡은 프로세스도 컨테이너 잠금을 잡아 종료 코드를 기록한다. 그래서 반드시 잠금을 푼 뒤에 기다린다.
-// 맡은 프로세스가 쥔 잠금 파일은 번들과 함께 지워지므로 action을 실행하기 전에 열어 둔다.
 func (r *runcRuntime) endContainer(ctx context.Context, id string, action func() error) error {
 	unlock, err := r.store.Lock(id)
 	if err != nil {
 		return err
 	}
-	watcher, err := shim.Watch(r.bundleMgr.Layout().ShimLockPath(id))
+	wait, err := r.endLocked(id, action)
+	unlock() // 레코드가 지워졌으면 잠금 파일도 함께 정리된다
 	if err != nil {
-		unlock()
 		return err
 	}
-	defer watcher.Close()
+	return wait(ctx)
+}
 
+// endLocked : endContainer에서 컨테이너 잠금을 쥐고 하는 부분. 성공하면 호출자가 잠금을 푼 뒤에 wait를 한 번 불러야 한다.
+// 맡은 프로세스가 쥔 잠금 파일은 번들과 함께 지워지므로 action을 실행하기 전에 열어 둔다.
+func (r *runcRuntime) endLocked(id string, action func() error) (wait func(context.Context) error, err error) {
+	watcher, err := shim.Watch(r.bundleMgr.Layout().ShimLockPath(id))
+	if err != nil {
+		return nil, err
+	}
 	timeout := r.shimExitTimeout
 	if meta, err := r.store.Get(id); err == nil && meta.AutoRemove {
 		timeout = r.shimRemoveTimeout
 	}
 
-	err = action()
-	unlock() // 레코드가 지워졌으면 잠금 파일도 함께 정리된다
-	if err != nil {
-		return err
+	if err := action(); err != nil {
+		watcher.Close()
+		return nil, err
 	}
-	if err := watcher.Wait(ctx, timeout); err != nil {
-		return fmt.Errorf("container %q has ended, but the gocker process in charge of it has not finished: %w", id, err)
-	}
-	return nil
+	return func(ctx context.Context) error {
+		defer watcher.Close()
+		if err := watcher.Wait(ctx, timeout); err != nil {
+			return fmt.Errorf("container %q has ended, but the gocker process in charge of it has not finished: %w", id, err)
+		}
+		return nil
+	}, nil
 }

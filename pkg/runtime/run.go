@@ -102,23 +102,8 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	}()
 	defer func() { release() }()
 
-	if opts.Detach {
-		_, err = r.Create(ctx, opts.CreateOptions)
-	} else {
-		proc, release, err = r.createForeground(ctx, opts, stdin)
-	}
+	proc, release, err = r.createAndStart(ctx, opts, stdin)
 	if err != nil {
-		return result, fmt.Errorf("create container: %w", err)
-	}
-	if proc.terminal != nil {
-		feedTerminal(proc.terminal, opts.Stdin, opts.TerminalSizes)
-	}
-
-	if err := r.start(ctx, id); err != nil {
-		err = fmt.Errorf("start container: %w", err)
-		if cErr := r.cleanup(id, !opts.Detach); cErr != nil {
-			err = errors.Join(err, cErr)
-		}
 		return result, err
 	}
 
@@ -128,10 +113,10 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	}
 
 	// --rm은 여기서 등록한다. 생성이 실패하면(예: 이미 있는 ID) 이 ID의 컨테이너는 Run이 만든 것이 아닐 수 있다.
-	// Run이 만든 것은 생성에 실패하면 create의 롤백이, 시작에 실패하면 위의 cleanup이 정리한다. detach면 컨테이너가 끝날 때 shim이 지운다.
+	// Run이 만든 것은 생성이나 시작에 실패하면 createAndStart가 정리한다. detach면 컨테이너가 끝날 때 shim이 지운다.
 	if opts.AutoRemove {
 		defer func() {
-			if cErr := r.cleanup(id, true); cErr != nil {
+			if cErr := r.cleanup(id); cErr != nil {
 				err = errors.Join(err, cErr)
 			}
 		}()
@@ -145,13 +130,74 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	return result, r.recordExit(id, exit)
 }
 
-// createForeground : shim 없이 gocker가 직접 `runc create`를 실행해 컨테이너의 부모가 된다. 호출 전에 reaper.Adopt가 불려 있어야 한다.
+// createAndStart : 컨테이너를 만들고 시작한다. 실패하면 만든 것을 정리하고 반환한다.
+// proc과 release는 포그라운드에서만 의미가 있다 (createForeground 참고). release는 실패했을 때도 부를 수 있다.
+//
+// 시작 결과가 정해질 때까지 컨테이너 잠금을 놓지 않는다. 생성과 시작 사이에 놓으면 다른 gocker가 먼저 시작할 수 있는데,
+// 그것을 시작 실패로 보고 정리하면 남이 시작한 컨테이너를 지우게 된다. 다른 gocker의 start / stop / rm은 그동안 기다린다.
+//
+// 반환할 때는 잠금이 풀려 있다. 컨테이너를 맡은 프로세스가 종료 코드를 기록하려면 이 잠금이 필요하기 때문이다.
+func (r *runcRuntime) createAndStart(ctx context.Context, opts RunOptions, stdin *os.File) (proc containerProcess, release func(), err error) {
+	release = func() {}
+	unlock, err := r.store.Lock(opts.ID)
+	if err != nil {
+		return proc, release, fmt.Errorf("create container: %w", err)
+	}
+	proc, release, waitShim, err := r.createAndStartLocked(ctx, opts, stdin)
+	unlock()
+	if waitShim != nil {
+		if wErr := waitShim(context.Background()); wErr != nil {
+			err = errors.Join(err, cleanupError(opts.ID, wErr))
+		}
+	}
+	return proc, release, err
+}
+
+// createAndStartLocked : createAndStart에서 잠금을 쥐고 하는 부분.
+// waitShim이 nil이 아니면 시작하지 못한 컨테이너를 맡았던 shim이 남아 있다. 잠금을 푼 뒤에 불러서 끝나기를 기다린다.
+func (r *runcRuntime) createAndStartLocked(ctx context.Context, opts RunOptions, stdin *os.File) (proc containerProcess, release func(), waitShim func(context.Context) error, err error) {
+	release = func() {}
+	id := opts.ID
+
+	if opts.Detach {
+		_, err = r.createLocked(ctx, opts.CreateOptions, r.launchShim(ctx, id))
+	} else {
+		proc, release, err = r.createForeground(ctx, opts, stdin)
+	}
+	if err != nil {
+		return proc, release, nil, fmt.Errorf("create container: %w", err)
+	}
+	if proc.terminal != nil {
+		feedTerminal(proc.terminal, opts.Stdin, opts.TerminalSizes)
+	}
+
+	if err = r.startLocked(ctx, id); err == nil {
+		return proc, release, nil, nil
+	}
+	err = fmt.Errorf("start container: %w", err)
+
+	// 호출자의 ctx가 취소되었어도 정리는 끝까지 한다. 포그라운드에서는 맡은 프로세스가 자기 자신이므로 기다리지 않는다.
+	remove := func() error { return r.removeLocked(context.Background(), id, true) }
+	var cErr error
+	if opts.Detach {
+		waitShim, cErr = r.endLocked(id, remove)
+	} else {
+		cErr = remove()
+	}
+	if cErr != nil {
+		err = errors.Join(err, cleanupError(id, cErr))
+	}
+	return proc, release, waitShim, err
+}
+
+// createForeground : shim 없이 gocker가 직접 `runc create`를 실행해 컨테이너의 부모가 된다.
+// 호출 전에 reaper.Adopt가 불려 있어야 하고, 컨테이너 잠금을 쥐고 있어야 한다.
 //
 // shim처럼 컨테이너를 맡고 있다는 표시로 잠금을 쥔다. 호출자는 종료 코드를 기록하고 --rm이면 지운 다음 release로 푼다.
 // release는 실패했을 때도 부를 수 있다.
 func (r *runcRuntime) createForeground(ctx context.Context, opts RunOptions, stdin *os.File) (proc containerProcess, release func(), err error) {
 	release = func() {}
-	_, err = r.create(ctx, opts.CreateOptions, func() error {
+	_, err = r.createLocked(ctx, opts.CreateOptions, func() error {
 		held, err := shim.Hold(r.bundleMgr.Layout().ShimLockPath(opts.ID))
 		if err != nil {
 			return err
@@ -283,17 +329,16 @@ func (r *runcRuntime) recordExit(id string, exit containerExit) (err error) {
 	return r.store.Put(meta)
 }
 
-// cleanup : 실패 경로 / --rm 에서 컨테이너를 강제 삭제한다. 이미 없으면(롤백 등으로 정리됨) 할 일이 없다.
+// cleanup : 이 프로세스가 맡은 컨테이너를 강제로 지운다 (--rm). 이미 없으면(다른 gocker가 지움) 할 일이 없다.
 // 호출자의 ctx가 취소된 뒤에도 정리는 끝까지 해야 하므로 별도의 컨텍스트를 쓴다.
-// own은 이 프로세스가 그 컨테이너를 맡고 있다는 뜻이다 (removeOwn).
-func (r *runcRuntime) cleanup(id string, own bool) error {
-	remove := r.remove
-	if own {
-		remove = r.removeOwn
-	}
-	err := remove(context.Background(), id, true)
+func (r *runcRuntime) cleanup(id string) error {
+	err := r.removeOwn(context.Background(), id, true)
 	if err == nil || errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
+	return cleanupError(id, err)
+}
+
+func cleanupError(id string, err error) error {
 	return fmt.Errorf("clean up container %s: %w", id, err)
 }

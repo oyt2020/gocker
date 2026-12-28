@@ -2135,15 +2135,17 @@ func TestDelete_AutoRemoveContainer(t *testing.T) {
 }
 
 // run -d --rm에서 시작에 실패하면 gocker가 바로 치운다. 남아 있던 shim도 조용히 끝난다.
+// shim이 끝나려면 컨테이너 잠금이 필요하므로, 잠금을 쥔 채 shim을 기다리면 안 된다.
 func TestRun_DetachWithRemoveStartFailure(t *testing.T) {
 	e := liveShimEnv(t, nil)
+	e.rt.(*runcRuntime).shimRemoveTimeout = time.Second
 	boom := errors.New("start failed")
 	e.runc.startErr = boom
 	time.AfterFunc(50*time.Millisecond, func() { e.shimReaper.release(137) }) // runc delete -f로 죽은 프로세스
 
 	res, err := e.rt.Run(context.Background(), RunOptions{CreateOptions: CreateOptions{AutoRemove: true}, Detach: true})
-	if !errors.Is(err, boom) {
-		t.Fatalf("run error = %v, want the start failure", err)
+	if !errors.Is(err, boom) || strings.Contains(err.Error(), "in charge") {
+		t.Fatalf("run error = %v, want only the start failure", err)
 	}
 	if err := e.waitShim(t); err != nil {
 		t.Fatalf("shim: %v", err)
@@ -2301,6 +2303,99 @@ func TestDelete_ForegroundReturnsAfterRunFinishes(t *testing.T) {
 	e.assertNoTrace(t, id)
 	if res, err := wait(); err != nil || res.ExitCode != 137 {
 		t.Fatalf("run = %+v, %v; want exit code 137", res, err)
+	}
+}
+
+// afterFirstUnlock : 컨테이너 잠금이 처음 풀리는 순간에 after를 부르는 저장소. 그때 끼어든 다른 gocker 프로세스를 흉내 낸다.
+type afterFirstUnlock struct {
+	store.ContainerStore
+	after func()
+}
+
+func (s *afterFirstUnlock) Lock(id string) (func(), error) {
+	unlock, err := s.ContainerStore.Lock(id)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		unlock()
+		if f := s.after; f != nil {
+			s.after = nil
+			f()
+		}
+	}, nil
+}
+
+// run하는 도중에 다른 gocker가 같은 컨테이너를 start해도, 한쪽만 성공하고 실행 중인 컨테이너는 지워지지 않는다
+func TestRun_ConcurrentStartPreservesContainer(t *testing.T) {
+	for _, detach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			e.runc.keepRunning = true
+			ctx := context.Background()
+			var startErr error
+			e.rt.(*runcRuntime).store = &afterFirstUnlock{e.store, func() {
+				startErr = e.rt.Start(ctx, "box")
+			}}
+
+			res, runErr := e.rt.Run(ctx, RunOptions{Detach: detach, CreateOptions: CreateOptions{Name: "box"}})
+			meta, err := e.rt.Get(ctx, res.ID)
+			if err != nil || meta.State != StateRunning || !e.bundle.Exists(res.ID) || len(e.runc.deleted) != 0 {
+				t.Fatalf("Start=%v Run=%v Get=%v deleted=%v", startErr, runErr, err, e.runc.deleted)
+			}
+			if runErr != nil || startErr == nil || !strings.Contains(startErr.Error(), "already running") {
+				t.Fatalf("Run=%v Start=%v, want only Run to start the container", runErr, startErr)
+			}
+		})
+	}
+}
+
+// 실제로 동시에 실행해도 같다. 끼어드는 start는 컨테이너를 만드는 동안 시작해 잠금을 기다린다.
+func TestRun_RacingStartNeverRemovesContainer(t *testing.T) {
+	for i := range 20 {
+		e := newTestEnv(t)
+		e.runc.keepRunning = true
+		const id = "aabbccddeeff"
+		started := make(chan error, 1)
+		e.runc.onCreate = func() { go func() { started <- e.rt.Start(context.Background(), id) }() }
+
+		_, runErr := e.rt.Run(context.Background(), RunOptions{Detach: i%2 == 0, CreateOptions: CreateOptions{ID: id}})
+		startErr := <-started
+		if (runErr == nil) == (startErr == nil) {
+			t.Fatalf("Run=%v Start=%v, want exactly one to succeed", runErr, startErr)
+		}
+		if _, err := e.store.Get(id); err != nil || len(e.runc.deleted) != 0 {
+			t.Fatalf("started container was removed: Run=%v Start=%v Get=%v deleted=%v", runErr, startErr, err, e.runc.deleted)
+		}
+	}
+}
+
+// 시작하지 못한 컨테이너는 잠금을 풀기 전에 지운다. 기다리던 start는 지워질 컨테이너를 시작하지 않고 "찾을 수 없음"을 받는다.
+func TestRun_StartFailureCleansUpBeforeOthersCanStart(t *testing.T) {
+	for _, detach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("detach=%t", detach), func(t *testing.T) {
+			e := newTestEnv(t)
+			boom := errors.New("start failed")
+			e.runc.startErr = boom
+			const id = "aabbccddeeff"
+			var startErr error
+			impl := e.rt.(*runcRuntime)
+			impl.store = &afterFirstUnlock{e.store, func() {
+				startErr = impl.start(context.Background(), id) // ID는 이미 알고 있고 잠금만 기다리던 start
+			}}
+
+			_, err := e.rt.Run(context.Background(), RunOptions{Detach: detach, CreateOptions: CreateOptions{ID: id}})
+			if !errors.Is(err, boom) {
+				t.Fatalf("run error = %v, want the start failure", err)
+			}
+			if !errors.Is(startErr, store.ErrNotFound) {
+				t.Fatalf("start error = %v, want ErrNotFound", startErr)
+			}
+			if len(e.runc.deleted) != 1 {
+				t.Fatalf("deleted = %v, want one deletion", e.runc.deleted)
+			}
+			e.assertNoTrace(t, id)
+		})
 	}
 }
 
