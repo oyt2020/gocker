@@ -4,10 +4,11 @@
 # 필요한 것: runc, containerd(ctr), jq, script(1), 네트워크, assets/alpine-minirootfs.tar.gz. 호스트에 있던 컨테이너는 건드리지 않지만 (isolate.sh), 테스트 도중 containerd를 잠시 멈추고 호스트의 이미지 중 alpine은 지웠다가 다시 받고 busybox(Docker Hub, quay.io)는 지운다.
 # 실패해도 멈추지 않고 끝까지 진행한다.
 set -u
-. "$(dirname "$0")/isolate.sh"
+. "$(dirname "$0")/isolate.sh" || exit 1
 set -a   # 이후 대입하는 변수는 모두 export: 테스트 명령 문자열(서브셸)에서 참조할 수 있도록
 
 cd "$(dirname "$0")/.." || exit 1   # 저장소 루트 (기본 이미지 경로 assets/ 가 작업 디렉터리 기준이다)
+. scripts/containerd.sh || exit 1   # set -a라서 함수도 서브셸에서 보인다
 OUT="${OUT:-/tmp/gocker-fulltest}"   # 결과와 테스트별 출력이 저장되는 곳 (실행할 때마다 비운다)
 rm -rf "$OUT"; mkdir -p "$OUT"
 RES="$OUT/results.tsv"; : > "$RES"
@@ -188,23 +189,12 @@ blocked() {
 last() { tail -n 1 "$OUTF" | tr -d '\r'; }
 
 # 분리된 저장소 안이므로 이번 실행이 만든 컨테이너만 지운다
-clean() {
-  $G ps -a -q 2>/dev/null | xargs -r $G rm -f >/dev/null 2>&1
-  runc list -q 2>/dev/null | xargs -r -n1 runc delete -f >/dev/null 2>&1
-}
+clean() { isolate_rm_all || exit 1; }
 
 restore_containerd() { systemctl start containerd >/dev/null 2>&1; }
 # containerd는 분리되지 않으므로, 실행마다 다른 이름과 네임스페이스를 쓰고 그것만 지운다
 CTR=gk-exec-$$-$RANDOM; CTR_NS=gocker-test-$$-$RANDOM
-clean_containerd() {
-  local ns
-  for ns in default "$CTR_NS"; do
-    ctr -n "$ns" task rm -f "$CTR" >/dev/null 2>&1
-    ctr -n "$ns" container rm "$CTR" >/dev/null 2>&1
-  done
-  ctr -n "$CTR_NS" images ls -q 2>/dev/null | xargs -r ctr -n "$CTR_NS" images rm --sync >/dev/null 2>&1
-  ctr namespaces rm "$CTR_NS" >/dev/null 2>&1
-}
+CTR_MADE=$(mktemp -d "$OUT/ctr-made.XXXXXX") || exit 1   # 만든 것의 기록 (containerd.sh)
 trap 'isolate_kill; restore_containerd; clean_containerd; isolate_cleanup' EXIT
 
 clean
@@ -638,7 +628,7 @@ S=containerd
 t D01 $S "version"                                    0 'containerd version' '$G version'
 
 # exec 대상: gocker run 은 runc 컨테이너를 만들기 때문에, containerd 컨테이너는 ctr 로 직접 만든다 (이미지도 ctr 로 따로 받는다)
-TMO=180 t D20 $S "(준비) ctr 로 containerd 컨테이너 실행" 0 '' 'ctr -n default images pull docker.io/library/alpine:latest >/dev/null && ctr -n default run -d docker.io/library/alpine:latest $CTR sleep 3000 && ctr -n default task ls'
+TMO=180 t D20 $S "(준비) ctr 로 containerd 컨테이너 실행" 0 '' 'ctr_run default && ctr -n default task ls'
 EXEC_READY=$RC
 if [ "$EXEC_READY" -eq 0 ]; then
   t D21 $S "exec: 명령 실행"                           0 '^exec-ok$' '$G exec $CTR echo exec-ok'
@@ -651,7 +641,7 @@ if [ "$EXEC_READY" -eq 0 ]; then
 else
   for n in 21 22 23 24 25 26 27; do blocked "D$n" $S "exec 테스트 $n" "gocker exec $CTR ..." "D20 (containerd 컨테이너 준비) 실패로 실행하지 못함"; done
 fi
-TMO=180 t D28 $S "(준비) ctr 로 다른 네임스페이스에 컨테이너 실행" 0 '' 'ctr -n $CTR_NS images pull docker.io/library/alpine:latest >/dev/null && ctr -n $CTR_NS run -d docker.io/library/alpine:latest $CTR sleep 3000'
+TMO=180 t D28 $S "(준비) ctr 로 다른 네임스페이스에 컨테이너 실행" 0 '' 'ctr_new_ns && ctr_run $CTR_NS'
 if [ "$RC" -eq 0 ]; then
   t D29 $S "exec --ns (다른 네임스페이스)"                     0 '^ns-ok$' '$G exec --ns $CTR_NS $CTR echo ns-ok'
 else
