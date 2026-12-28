@@ -3,8 +3,9 @@
 # 사용법: go build -o gocker . && sudo bash scripts/imagetest.sh
 # 필요한 것: root, runc, jq, curl, nsenter, 네트워크. containerd는 필요 없다.
 # 처음에는 이미지 약 1.6GB를 내려받는다. 받은 이미지는 지우지 않으므로 다시 실행하면 빠르다.
-# 이름이 it- 로 시작하는 컨테이너만 만들고 지운다. 다른 컨테이너는 건드리지 않는다.
+# 호스트에 있던 컨테이너는 건드리지 않는다 (isolate.sh).
 set -u
+. "$(dirname "$0")/isolate.sh"
 cd "$(dirname "$0")/.." || exit 1
 
 G="${GOCKER:-./gocker}"
@@ -12,7 +13,7 @@ ROOT=/var/lib/gocker
 OUT=$(mktemp -d)
 JOBS="${JOBS:-2}"         # 동시에 실행할 테스트 수
 READY_TIMEOUT="${READY_TIMEOUT:-90}"
-trap 'rm -rf "$OUT"' EXIT
+trap 'isolate_cleanup; rm -rf "$OUT"' EXIT
 
 ms() { echo $(( $(date +%s%N) / 1000000 )); }
 result() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" > "$OUT/$2.result"; }  # PASS|FAIL 이름 설명
@@ -24,7 +25,6 @@ logs_of() { "$G" logs "it-$1" 2>&1; }
 svc() {
   local name=$1 image=$2 ready=$3 bye=$4 signal=$5 http=$6; shift 6
   local id t0 up=0 pid code= t1 t2 got
-  "$G" rm -f "it-$name" >/dev/null 2>&1
   t0=$(ms)
   if ! id=$("$G" run -d --name "it-$name" "$@" "$image" 2>"$OUT/$name.err"); then
     result FAIL "$name" "run 실패: $(tail -n 1 "$OUT/$name.err")"; return

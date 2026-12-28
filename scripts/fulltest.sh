@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # gocker 전체 명령어 / 플래그 테스트 (root 필요). 결과는 $OUT/results.tsv 에 한 줄씩 기록한다.
 # 사용법: go build -o gocker . && sudo bash scripts/fulltest.sh
-# 필요한 것: runc, containerd(ctr), jq, script(1), 네트워크, assets/alpine-minirootfs.tar.gz. 다른 gocker 컨테이너가 없는 호스트에서 실행할 것 (기존 컨테이너를 모두 지운다).
+# 필요한 것: runc, containerd(ctr), jq, script(1), 네트워크, assets/alpine-minirootfs.tar.gz. 호스트에 있던 컨테이너는 건드리지 않지만 (isolate.sh), 테스트 도중 containerd를 잠시 멈추고 호스트의 이미지 중 alpine은 지웠다가 다시 받고 busybox(Docker Hub, quay.io)는 지운다.
 # 실패해도 멈추지 않고 끝까지 진행한다.
 set -u
+. "$(dirname "$0")/isolate.sh"
 set -a   # 이후 대입하는 변수는 모두 export: 테스트 명령 문자열(서브셸)에서 참조할 수 있도록
 
 cd "$(dirname "$0")/.." || exit 1   # 저장소 루트 (기본 이미지 경로 assets/ 가 작업 디렉터리 기준이다)
@@ -27,7 +28,7 @@ count() { $G ps -a -q | wc -l; }
 clog()  { $G logs "$1"; }
 tlog()  { clog "$1" | tr -d '\r'; }                                      # 터미널 출력은 줄 끝이 CRLF다
 shimof(){ pgrep -f "^gocker shim $1\$"; }                              # 컨테이너를 맡은 shim의 PID
-nshim() { pgrep -xc gocker-shim; }                                       # shim 수
+nshim() { pgrep --ns $$ --nslist mnt -xc gocker-shim; }                   # shim 수 (호스트의 shim은 세지 않는다)
 waitec(){ for _ in $(seq 100); do [ "$(ec "$1")" != none ] && return; sleep 0.05; done; echo "no exit code after 5s"; return 1; }  # 종료 코드가 기록될 때까지
 par()   { seq "$1" | xargs -P 4 -I{} bash -c ". $H; $2"; }                # $2를 $1번, 4개씩 동시에. 하나라도 실패하면 실패
 stop43(){ # SIGTERM을 받으면 43으로 끝나는 컨테이너를 stop하고, 반환 직후 종료 코드를 확인한다
@@ -186,13 +187,25 @@ blocked() {
 
 last() { tail -n 1 "$OUTF" | tr -d '\r'; }
 
+# 분리된 저장소 안이므로 이번 실행이 만든 컨테이너만 지운다
 clean() {
   $G ps -a -q 2>/dev/null | xargs -r $G rm -f >/dev/null 2>&1
   runc list -q 2>/dev/null | xargs -r -n1 runc delete -f >/dev/null 2>&1
 }
 
 restore_containerd() { systemctl start containerd >/dev/null 2>&1; }
-trap 'restore_containerd' EXIT
+# containerd는 분리되지 않으므로, 실행마다 다른 이름과 네임스페이스를 쓰고 그것만 지운다
+CTR=gk-exec-$$-$RANDOM; CTR_NS=gocker-test-$$-$RANDOM
+clean_containerd() {
+  local ns
+  for ns in default "$CTR_NS"; do
+    ctr -n "$ns" task rm -f "$CTR" >/dev/null 2>&1
+    ctr -n "$ns" container rm "$CTR" >/dev/null 2>&1
+  done
+  ctr -n "$CTR_NS" images ls -q 2>/dev/null | xargs -r ctr -n "$CTR_NS" images rm --sync >/dev/null 2>&1
+  ctr namespaces rm "$CTR_NS" >/dev/null 2>&1
+}
+trap 'isolate_kill; restore_containerd; clean_containerd; isolate_cleanup' EXIT
 
 clean
 IMG=assets/alpine-minirootfs.tar.gz
@@ -625,36 +638,32 @@ S=containerd
 t D01 $S "version"                                    0 'containerd version' '$G version'
 
 # exec 대상: gocker run 은 runc 컨테이너를 만들기 때문에, containerd 컨테이너는 ctr 로 직접 만든다 (이미지도 ctr 로 따로 받는다)
-TMO=180 t D20 $S "(준비) ctr 로 containerd 컨테이너 gk-exec 실행" 0 '' 'ctr -n default images pull docker.io/library/alpine:latest >/dev/null && ctr -n default run -d docker.io/library/alpine:latest gk-exec sleep 3000 && ctr -n default task ls'
+TMO=180 t D20 $S "(준비) ctr 로 containerd 컨테이너 실행" 0 '' 'ctr -n default images pull docker.io/library/alpine:latest >/dev/null && ctr -n default run -d docker.io/library/alpine:latest $CTR sleep 3000 && ctr -n default task ls'
 EXEC_READY=$RC
 if [ "$EXEC_READY" -eq 0 ]; then
-  t D21 $S "exec: 명령 실행"                           0 '^exec-ok$' '$G exec gk-exec echo exec-ok'
-  t D22 $S "exec: 종료 코드 전파 (exit 5)"             5 '' "\$G exec gk-exec sh -c 'exit 5'"
-  t D23 $S "exec -t"                                   0 'IS_TTY' "script -qec \"\$G exec -t gk-exec sh -c '[ -t 1 ] && echo IS_TTY || echo NO_TTY'\" /dev/null"
-  TMO=15 t D24 $S "exec -i"                                   0 '^piped$' 'echo piped | $G exec -i gk-exec cat'
-  t D25 $S "exec -it"                                  6 'in-5-exec' "printf 'echo in-\$((2+3))-exec\\nexit 6\\n' | script -qec \"\$G exec -it gk-exec sh\" /dev/null"
-  t D26 $S "exec -d (백그라운드 실행)"                 0 '' '$G exec -d gk-exec touch /tmp/exec-d-marker && sleep 1 && $G exec gk-exec ls /tmp/exec-d-marker'
+  t D21 $S "exec: 명령 실행"                           0 '^exec-ok$' '$G exec $CTR echo exec-ok'
+  t D22 $S "exec: 종료 코드 전파 (exit 5)"             5 '' "\$G exec $CTR sh -c 'exit 5'"
+  t D23 $S "exec -t"                                   0 'IS_TTY' "script -qec \"\$G exec -t $CTR sh -c '[ -t 1 ] && echo IS_TTY || echo NO_TTY'\" /dev/null"
+  TMO=15 t D24 $S "exec -i"                                   0 '^piped$' 'echo piped | $G exec -i $CTR cat'
+  t D25 $S "exec -it"                                  6 'in-5-exec' "printf 'echo in-\$((2+3))-exec\\nexit 6\\n' | script -qec \"\$G exec -it $CTR sh\" /dev/null"
+  t D26 $S "exec -d (백그라운드 실행)"                 0 '' '$G exec -d $CTR touch /tmp/exec-d-marker && sleep 1 && $G exec $CTR ls /tmp/exec-d-marker'
   t D27 $S "exec: 존재하지 않는 컨테이너는 실패"       nz '' '$G exec no-such-container echo x'
 else
-  for n in 21 22 23 24 25 26 27; do blocked "D$n" $S "exec 테스트 $n" "gocker exec gk-exec ..." "D20 (containerd 컨테이너 준비) 실패로 실행하지 못함"; done
+  for n in 21 22 23 24 25 26 27; do blocked "D$n" $S "exec 테스트 $n" "gocker exec $CTR ..." "D20 (containerd 컨테이너 준비) 실패로 실행하지 못함"; done
 fi
-TMO=180 t D28 $S "(준비) ctr 로 gocker-test 네임스페이스에 gk-exec2 실행" 0 '' 'ctr -n gocker-test images pull docker.io/library/alpine:latest >/dev/null && ctr -n gocker-test run -d docker.io/library/alpine:latest gk-exec2 sleep 3000'
+TMO=180 t D28 $S "(준비) ctr 로 다른 네임스페이스에 컨테이너 실행" 0 '' 'ctr -n $CTR_NS images pull docker.io/library/alpine:latest >/dev/null && ctr -n $CTR_NS run -d docker.io/library/alpine:latest $CTR sleep 3000'
 if [ "$RC" -eq 0 ]; then
-  t D29 $S "exec --ns gocker-test"                     0 '^ns-ok$' '$G exec --ns gocker-test gk-exec2 echo ns-ok'
+  t D29 $S "exec --ns (다른 네임스페이스)"                     0 '^ns-ok$' '$G exec --ns $CTR_NS $CTR echo ns-ok'
 else
-  blocked D29 $S "exec --ns gocker-test" "gocker exec --ns gocker-test gk-exec2 echo ns-ok" "D28 (containerd 컨테이너 준비) 실패로 실행하지 못함"
+  blocked D29 $S "exec --ns (다른 네임스페이스)" "gocker exec --ns $CTR_NS $CTR echo ns-ok" "D28 (containerd 컨테이너 준비) 실패로 실행하지 못함"
 fi
 t D30 $S "exec: 인자 없으면 실패"                     nz '' '$G exec'
-t D31 $S "exec: 명령 없이 컨테이너만 주면 실패"       nz '' '$G exec gk-exec'
+t D31 $S "exec: 명령 없이 컨테이너만 주면 실패"       nz '' '$G exec $CTR'
 t D32 $S "exec -h"                                    0 'Usage: gocker exec' '$G exec -h'
 XR=$($G run -d --name x-runc alpine sleep 300)
 t D33 $S "[관찰] gocker run 으로 만든 컨테이너에 exec" any '' '$G exec x-runc echo hi; echo "rc=$?"'
 clean
-ctr -n default task kill -s SIGKILL gk-exec >/dev/null 2>&1; ctr -n gocker-test task kill -s SIGKILL gk-exec2 >/dev/null 2>&1
-sleep 1
-ctr -n default container rm gk-exec >/dev/null 2>&1; ctr -n gocker-test container rm gk-exec2 >/dev/null 2>&1
-ctr -n default task rm -f gk-exec >/dev/null 2>&1; ctr -n default container rm gk-exec >/dev/null 2>&1
-ctr -n gocker-test task rm -f gk-exec2 >/dev/null 2>&1; ctr -n gocker-test container rm gk-exec2 >/dev/null 2>&1
+clean_containerd
 
 ############################################################ containerd 없이 lifecycle 동작 (Phase 2 완료 조건)
 S=독립성
