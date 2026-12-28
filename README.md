@@ -836,8 +836,14 @@ sudo bash scripts/fulltest.sh
 sudo bash scripts/imagetest.sh
 ```
 
-세 스크립트는 호스트의 컨테이너와 분리된 저장소에서 실행되므로, 이미 있던 컨테이너를 건드리지 않는다([scripts/isolate.sh](scripts/isolate.sh)). 이미지는 다시 받지 않도록 호스트의 것을 함께 쓴다. `e2e.sh`와 `fulltest.sh`는 `rmi`를 확인하면서 `quay.io/prometheus/busybox`를 지우고, `fulltest.sh`는 Docker Hub의 `busybox`도 지운다. 분리가 잘 되는지는 아래 명령으로 확인한다. 15초쯤 걸린다.
+세 스크립트는 호스트의 컨테이너와 분리된 저장소에서 실행되므로, 이미 있던 컨테이너를 건드리지 않는다([scripts/isolate.sh](scripts/isolate.sh)). 이미지는 다시 받지 않도록 호스트의 것을 함께 쓴다. `e2e.sh`와 `fulltest.sh`는 `rmi`를 확인하면서 `quay.io/prometheus/busybox`를 지우고, `fulltest.sh`는 Docker Hub의 `busybox`도 지운다. containerd는 분리되지 않으므로 이번 실행이 만든 컨테이너와 네임스페이스만 기록해 두었다가 지운다([scripts/containerd.sh](scripts/containerd.sh)).
+
+분리가 잘 되는지, 준비에 실패하거나 이름이 겹쳐도 원래 있던 것을 지우지 않는지는 아래 두 명령으로 확인한다. 각각 15초쯤 걸린다. 하나씩 차례로 실행한다.
 
 ```bash
 sudo bash scripts/isolatetest.sh
+```
+
+```bash
+sudo bash scripts/cleanuptest.sh
 ```

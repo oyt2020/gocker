@@ -258,9 +258,12 @@ TTY가 없는 포그라운드에서는 복사 고루틴을 두지 않고 파일 
 | 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. containerd를 잠시 멈춘다 | 317개 테스트 ([결과](phase2-shim-test-report.md)) |
 | 실제 공개 이미지 | [scripts/imagetest.sh](../scripts/imagetest.sh) | root, 실제 runc와 레지스트리 | 13개 ([결과](phase2-shim-test-report.md)) |
 | 테스트 분리 | [scripts/isolatetest.sh](../scripts/isolatetest.sh) | root, 실제 runc. 위 세 스크립트가 호스트에 있던 컨테이너를 건드리지 않는지 확인한다 | 7개 확인 |
-| CI | `.github/workflows/e2e.yml` | GitHub Actions, runc 버전 고정 | 테스트 분리 확인, E2E 실행 |
+| 테스트 정리 | [scripts/cleanuptest.sh](../scripts/cleanuptest.sh) | root, 모의 명령. 분리에 실패하거나 containerd에서 이름이 겹쳐도 원래 있던 것을 지우지 않는지 확인한다 | 21개 확인 |
+| CI | `.github/workflows/e2e.yml` | GitHub Actions, runc 버전 고정 | 테스트 분리와 정리 확인, E2E 실행 |
 
-root가 필요한 위의 세 스크립트는 [scripts/isolate.sh](../scripts/isolate.sh)로 별도 마운트 네임스페이스에서 실행되고, 그 안에서 `/var/lib/gocker`와 `/run/runc`를 빈 폴더로 덮는다. 만든 컨테이너의 ID를 기록해 지우는 대신 이렇게 하면, 목록이 비어 있다고 보는 테스트를 그대로 쓸 수 있고 생성 도중 죽는 컨테이너도 놓치지 않는다. 이미지 폴더만 호스트의 것을 함께 쓴다.
+root가 필요한 위의 세 스크립트는 [scripts/isolate.sh](../scripts/isolate.sh)로 별도 마운트 네임스페이스에서 실행되고, 그 안에서 `/var/lib/gocker`와 `/run/runc`를 빈 폴더로 덮는다. 만든 컨테이너의 ID를 기록해 지우는 대신 이렇게 하면, 목록이 비어 있다고 보는 테스트를 그대로 쓸 수 있고 생성 도중 죽는 컨테이너도 놓치지 않는다. 이미지 폴더만 호스트의 것을 함께 쓴다. 분리하지 못하면 곧바로 끝나고, 컨테이너를 한꺼번에 지우는 함수는 지금 보이는 저장소가 이번 실행이 덮은 것인지 확인한 뒤에만 지운다.
+
+containerd는 분리되지 않는다. 그래서 `fulltest.sh`는 이름이 이미 있으면 실패하는 명령으로 컨테이너와 네임스페이스를 만들고, 성공한 것만 파일에 기록해 두었다가 지운다([scripts/containerd.sh](../scripts/containerd.sh)). 만든 직후 기록하기 전에 죽으면 만든 것이 남을 수 있지만, 원래 있던 것을 지우는 일은 없다.
 
 ## 9. Phase 3와의 경계
 
