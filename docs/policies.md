@@ -53,10 +53,11 @@ shim은 새 세션에서 실행되므로 사용자의 Ctrl+C나 터미널이 닫
 | 3 | 시간 초과 시 SIGKILL 전송 | |
 | 4 | 종료 확인 | 최대 5초 |
 | 5 | 그래도 살아 있으면 에러 | |
-| 6 | 컨테이너를 맡은 shim이 종료 코드를 기록하고 끝나기를 기다린다 | 최대 5초. `--rm`으로 만들었으면 삭제까지 기다리므로 최대 1분 |
+| 6 | 컨테이너를 맡은 프로세스(shim 또는 포그라운드 `run`)가 종료 코드를 기록하고 할 일을 마치기를 기다린다 | 최대 5초. `--rm`으로 만들었으면 삭제까지 기다리므로 최대 1분 |
 
 - `STOPPED`는 종료를 확인한 경우에만 기록한다.
-- 6번에서 시간이 지나도 shim이 끝나지 않으면 에러를 반환한다. 컨테이너가 중지된 것은 이미 기록되어 있다. shim이 없거나 이미 죽었으면 기다리지 않는다.
+- 6번에서 시간이 지나도 맡은 프로세스가 할 일을 마치지 못하면(예: 포그라운드 `run`을 Ctrl+Z로 멈춤) 에러를 반환한다. 컨테이너가 중지된 것은 이미 기록되어 있다. 맡은 프로세스가 없거나 이미 죽었으면 기다리지 않는다.
+- 포그라운드 `run`이 남은 출력을 화면에 옮기는 일은 기다리지 않는다. 받는 쪽이 느리면(예: `| less`) 끝나지 않을 수 있기 때문이다.
 - 취소, runc 조회 실패, 신호 전송 실패, SIGKILL 뒤에도 살아 있는 경우는 에러를 반환하고 레코드를 건드리지 않는다.
 - 신호를 보내려는 순간 컨테이너가 스스로 끝났다면 신호 전송 실패로 보지 않는다.
 - 신호는 컨테이너의 init 프로세스에만 보낸다.
@@ -195,7 +196,7 @@ shim이 받은 출력을 `container.log`에 쓴다. 형식은 [README](../README
 |---|---|---|---|
 | 컨테이너 잠금 | `state/<id>.lock` | 생성 전체, `start`, `stop`, `rm`, 종료 코드 기록, `--rm` 삭제 | 컨테이너 하나 |
 | 이름 잠금 | `state/names.lock` | 이름 중복 검사에서 레코드 기록까지 | 저장소 전체 |
-| shim 잠금 | `containers/<id>/shim.lock` | shim이 살아 있는 동안 (배타). `stop`, `rm`, `logs -f`는 풀렸는지 확인만 한다(공유, 기다리지 않음) | 컨테이너 하나 |
+| shim 잠금 | `containers/<id>/shim.lock` | 컨테이너를 맡은 프로세스(shim 또는 포그라운드 `run`)가 할 일을 마칠 때까지 (배타). `stop`, `rm`, `logs -f`는 풀렸는지 확인만 한다(공유, 기다리지 않음) | 컨테이너 하나 |
 | 이미지 내용 잠금 | `images/content.lock` | `pull` 전체와 레이어를 푸는 동안(공유), 레이어 정리(배타, 기다리지 않음) | 이미지 저장소 전체 |
 | 이미지 목록 잠금 | `images/index.lock` | `index.json`을 읽고 고쳐 쓰는 동안 | 이미지 저장소 전체 |
 
@@ -206,8 +207,8 @@ shim이 받은 출력을 `container.log`에 쓴다. 형식은 [README](../README
 - `stop`은 대기하는 동안 컨테이너 잠금을 쥐고 있다. 그동안 같은 컨테이너에 대한 다른 명령은 기다린다.
 - 포그라운드 `run`과 shim은 컨테이너가 실행되는 동안 컨테이너 잠금을 쥐지 않는다. 그래서 다른 터미널에서 `stop`할 수 있다.
 - shim은 자신을 띄운 gocker가 컨테이너 잠금을 쥐고 기다리는 동안 컨테이너를 만든다. 그래서 결과를 알리기 전에는 이 잠금을 잡지 않는다.
-- `stop`과 `rm`은 컨테이너 잠금을 푼 뒤에 shim을 기다린다. shim이 종료 코드를 기록하려면 이 잠금이 필요하므로, 쥔 채로 기다리면 서로를 기다리게 된다.
-- shim이 `--rm` 컨테이너를 지울 때는 `rm`과 같은 순서로 지우되 shim을 기다리지 않는다. 기다릴 shim이 자기 자신이기 때문이다.
+- `stop`과 `rm`은 컨테이너 잠금을 푼 뒤에 컨테이너를 맡은 프로세스를 기다린다. 그 프로세스가 종료 코드를 기록하려면 이 잠금이 필요하므로, 쥔 채로 기다리면 서로를 기다리게 된다.
+- 맡은 프로세스가 컨테이너를 직접 지울 때는(`--rm`, 포그라운드 `run`의 시작 실패) `rm`과 같은 순서로 지우되 기다리지 않는다. 기다릴 상대가 자기 자신이기 때문이다.
 - 이미지 정리는 내용 잠금을 바로 얻지 못하면(다른 gocker가 받는 중) 지우지 않고 넘어간다. 남은 레이어는 다음 정리가 지운다.
 - 컨테이너를 만들 때는 컨테이너 잠금을 잡은 채 이미지 내용 잠금(공유)을 잡는다. 반대 순서로 잡는 곳은 없다. 이미지 잠금 둘을 함께 잡을 때는 내용 잠금이 먼저다.
 
@@ -306,9 +307,9 @@ ctx를 가장 먼저 확인한다. 취소로 runc가 죽으면 stderr의 내용�
 | `defaultStopPollInterval` | 200ms | [stop.go](../pkg/runtime/stop.go) | `stop`의 종료 확인 주기 |
 | `defaultKillWaitTimeout` | 5초 | [stop.go](../pkg/runtime/stop.go) | SIGKILL 뒤 종료 확인 (`stop`, 취소 공통) |
 | `defaultCancelStopTimeout` | 2초 | [run.go](../pkg/runtime/run.go) | 포그라운드 취소에서 SIGTERM 뒤 대기 |
-| `defaultShimExitTimeout` | 5초 | [runtime/shim.go](../pkg/runtime/shim.go) | `stop`, `rm`에서 shim이 끝나기를 기다리는 시간 |
-| `watchInterval` | 10ms | [shim/lock.go](../pkg/shim/lock.go) | shim이 끝났는지 확인하는 주기 |
-| `defaultShimRemoveTimeout` | 1분 | [runtime/shim.go](../pkg/runtime/shim.go) | 위와 같고, shim이 `--rm` 삭제까지 맡았을 때 |
+| `defaultShimExitTimeout` | 5초 | [runtime/shim.go](../pkg/runtime/shim.go) | `stop`, `rm`에서 컨테이너를 맡은 프로세스가 할 일을 마치기를 기다리는 시간 |
+| `watchInterval` | 10ms | [shim/lock.go](../pkg/shim/lock.go) | 위의 프로세스가 할 일을 마쳤는지 확인하는 주기 |
+| `defaultShimRemoveTimeout` | 1분 | [runtime/shim.go](../pkg/runtime/shim.go) | `defaultShimExitTimeout`과 같고, 할 일에 `--rm` 삭제가 있을 때 |
 | `outputDrainTimeout` | 500ms | [output.go](../pkg/runtime/output.go) | 컨테이너 종료 뒤 남은 출력이 더 나오기를 기다리는 시간 (읽을 때마다 새로 센다) |
 | `logPollInterval` | 100ms | [logs.go](../pkg/runtime/logs.go) | `logs -f`가 새 출력을 확인하는 주기 |
 | `ptyReopenInterval` | 100ms | [output.go](../pkg/runtime/output.go) | 컨테이너가 터미널을 모두 닫았을 때 다시 열었는지 확인하는 주기 |
