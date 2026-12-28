@@ -824,14 +824,20 @@ E2E 테스트는 root 권한과 runc, `script(1)`, 네트워크, `assets/alpine-
 sudo bash scripts/e2e.sh
 ```
 
-모든 명령어와 플래그를 확인하는 전체 테스트는 containerd와 `jq`도 필요하다. **호스트의 gocker 컨테이너를 모두 지우고 테스트 도중 containerd를 잠시 멈추므로** 테스트 전용 호스트에서 실행한다. 6분쯤 걸린다. 결과는 [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md)에 있다.
+모든 명령어와 플래그를 확인하는 전체 테스트는 containerd와 `jq`도 필요하다. **테스트 도중 containerd를 잠시 멈추고, 받아 둔 `alpine`과 `busybox` 이미지를 지우므로** 테스트 전용 호스트에서 실행하는 것이 좋다. 6분쯤 걸린다. 결과는 [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md)에 있다.
 
 ```bash
 sudo bash scripts/fulltest.sh
 ```
 
-실제 공개 이미지(nginx, postgres, mysql, grafana 등)를 실행해 보는 테스트는 `jq`, `curl`, `nsenter`가 필요하다. 처음에는 이미지 약 1.6GB를 내려받는다. 다른 컨테이너는 건드리지 않는다.
+실제 공개 이미지(nginx, postgres, mysql, grafana 등)를 실행해 보는 테스트는 `jq`, `curl`, `nsenter`가 필요하다. 처음에는 이미지 약 1.6GB를 내려받는다.
 
 ```bash
 sudo bash scripts/imagetest.sh
+```
+
+세 스크립트는 호스트의 컨테이너와 분리된 저장소에서 실행되므로, 이미 있던 컨테이너를 건드리지 않는다([scripts/isolate.sh](scripts/isolate.sh)). 이미지는 다시 받지 않도록 호스트의 것을 함께 쓴다. `e2e.sh`와 `fulltest.sh`는 `rmi`를 확인하면서 `quay.io/prometheus/busybox`를 지우고, `fulltest.sh`는 Docker Hub의 `busybox`도 지운다. 분리가 잘 되는지는 아래 명령으로 확인한다. 15초쯤 걸린다.
+
+```bash
+sudo bash scripts/isolatetest.sh
 ```

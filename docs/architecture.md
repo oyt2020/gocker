@@ -255,9 +255,12 @@ TTY가 없는 포그라운드에서는 복사 고루틴을 두지 않고 파일 
 |---|---|---|---|
 | 단위 테스트 | 각 패키지의 `*_test.go` | root 불필요. `runtime`은 가짜 runc와 가짜 reaper로, `image`와 `registry`는 가짜 레지스트리로 검증. 터미널은 실제 PTY를, `attach`는 실제 유닉스 소켓을 쓴다 | 하위 테스트 포함 321개 통과 |
 | E2E | [scripts/e2e.sh](../scripts/e2e.sh) | root, 실제 runc, 네트워크 | 119개 케이스 |
-| 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. 호스트의 gocker 컨테이너를 모두 지우고 containerd를 잠시 멈춘다 | 317개 테스트 ([결과](phase2-shim-test-report.md)) |
+| 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. containerd를 잠시 멈춘다 | 317개 테스트 ([결과](phase2-shim-test-report.md)) |
 | 실제 공개 이미지 | [scripts/imagetest.sh](../scripts/imagetest.sh) | root, 실제 runc와 레지스트리 | 13개 ([결과](phase2-shim-test-report.md)) |
-| CI | `.github/workflows/e2e.yml` | GitHub Actions, runc 버전 고정 | E2E 실행 |
+| 테스트 분리 | [scripts/isolatetest.sh](../scripts/isolatetest.sh) | root, 실제 runc. 위 세 스크립트가 호스트에 있던 컨테이너를 건드리지 않는지 확인한다 | 7개 확인 |
+| CI | `.github/workflows/e2e.yml` | GitHub Actions, runc 버전 고정 | 테스트 분리 확인, E2E 실행 |
+
+root가 필요한 위의 세 스크립트는 [scripts/isolate.sh](../scripts/isolate.sh)로 별도 마운트 네임스페이스에서 실행되고, 그 안에서 `/var/lib/gocker`와 `/run/runc`를 빈 폴더로 덮는다. 만든 컨테이너의 ID를 기록해 지우는 대신 이렇게 하면, 목록이 비어 있다고 보는 테스트를 그대로 쓸 수 있고 생성 도중 죽는 컨테이너도 놓치지 않는다. 이미지 폴더만 호스트의 것을 함께 쓴다.
 
 ## 9. Phase 3와의 경계
 
