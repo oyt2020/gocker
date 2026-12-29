@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/oyt2020/gocker/pkg/attach"
 	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/shim"
+	"github.com/oyt2020/gocker/pkg/util"
 )
 
 const (
@@ -79,7 +79,7 @@ func (r *runcRuntime) shimCreate(ctx context.Context, id string, users *attach.S
 	}
 
 	// 컨테이너에 파일을 직접 연결하지 않고 shim이 옮긴다. 그래야 줄마다 시각과 출처를 남길 수 있다. 파일은 shim이 끝날 때 함께 닫힌다.
-	file, err := os.OpenFile(r.bundleMgr.Layout().LogFilePath(id), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	file, err := util.OpenPrivateAppend(r.bundleMgr.Layout().LogFilePath(id))
 	if err != nil {
 		return nil, proc, fmt.Errorf("open container log file: %w", err)
 	}

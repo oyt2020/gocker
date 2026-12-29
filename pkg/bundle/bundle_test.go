@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -158,5 +160,70 @@ func TestBundleManager_CreateRemovesBundleOnUnpackPanic(t *testing.T) {
 	}
 	if _, err := bm.Create(context.Background(), id, nil); err != nil {
 		t.Errorf("create after the panic: %v", err)
+	}
+}
+
+// containers/에는 컨테이너의 파일이 원래 권한 그대로 있다. 다른 사용자가 읽거나, 그 안의 setuid 파일을 실행할 수 없어야 한다.
+// 이전 버전이 0755로 만든 폴더도 다음에 번들을 만들 때 바뀐다. 상위 폴더는 state/, images/와 함께 쓰므로 그대로 둔다.
+func TestBundleManager_ContainersDirIsPrivate(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0))
+	for _, name := range []string{"new", "existing"} {
+		t.Run(name, func(t *testing.T) {
+			layout := NewLayout(filepath.Join(t.TempDir(), "gocker"))
+			dirs := map[string]os.FileMode{filepath.Dir(layout.ContainersDir()): 0755, layout.ContainersDir(): 0700}
+			if name == "existing" {
+				if err := os.MkdirAll(layout.ContainersDir(), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := NewBundleManager(layout).Create(context.Background(), "c8a19d3f10be", nil); err != nil {
+				t.Fatal(err)
+			}
+			for dir, want := range dirs {
+				info, err := os.Stat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode := info.Mode().Perm(); mode != want {
+					t.Errorf("%s mode=%#o, want %#o", dir, mode, want)
+				}
+			}
+		})
+	}
+}
+
+// 다른 사용자가 소유한 containers/는 권한을 줄여도 그 사용자가 들어가고 되돌릴 수 있으므로, 권한을 바꾸거나 번들을 만들기 전에 거부한다
+func TestBundleManager_RejectsForeignContainersDir(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to change the owner")
+	}
+	for _, mode := range []os.FileMode{0700, 0755} {
+		t.Run(mode.String(), func(t *testing.T) {
+			layout := NewLayout(filepath.Join(t.TempDir(), "gocker"))
+			dir := layout.ContainersDir()
+			if err := os.MkdirAll(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, mode); err != nil { // umask와 상관없이 이 권한이어야 한다
+				t.Fatal(err)
+			}
+			if err := os.Chown(dir, 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := NewBundleManager(layout).Create(context.Background(), "c8a19d3f10be", nil); err == nil || !strings.Contains(err.Error(), "65534") {
+				t.Errorf("create error = %v, want it to name the owner", err)
+			}
+			info, err := os.Stat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != mode {
+				t.Errorf("mode=%#o, want it unchanged (%#o)", got, mode)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+				t.Errorf("entries = %v, %v; want no bundle", entries, err)
+			}
+		})
 	}
 }

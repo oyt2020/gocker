@@ -164,7 +164,7 @@ sudo ./gocker rm my-box
 | 경로 | 내용 |
 |---|---|
 | `/var/lib/gocker/state/` | 컨테이너 레코드(`<id>.json`)와 잠금 파일 |
-| `/var/lib/gocker/containers/<id>/` | OCI 번들(`config.json`, `rootfs/`), 로그(`container.log`, `runc.log`, `shim.log`), `attach`가 접속하는 소켓(`attach.sock`) |
+| `/var/lib/gocker/containers/<id>/` | OCI 번들(`config.json`, `rootfs/`), 로그(`container.log`, `runc.log`, `shim.log`), `attach`가 접속하는 소켓(`attach.sock`). `containers/`에는 root만 들어갈 수 있다 |
 | `/var/lib/gocker/images/` | 내려받은 이미지 (OCI Image Layout) |
 
 ---
@@ -484,7 +484,7 @@ gocker logs -f -t my-box
 
 ### 저장 형식
 
-로그는 `/var/lib/gocker/containers/<id>/container.log`에 있다. 출력 한 줄이 파일의 한 줄이고, 쿠버네티스가 컨테이너 런타임에 요구하는 로그 형식(CRI)과 같다. 다른 프로그램이 이 파일을 직접 읽어도 된다.
+로그는 `/var/lib/gocker/containers/<id>/container.log`에 있다. 출력 한 줄이 파일의 한 줄이고, 쿠버네티스가 컨테이너 런타임에 요구하는 로그 형식(CRI)과 같다. root로 실행한 다른 프로그램이 이 파일을 직접 읽어도 된다.
 
 ```
 2026-12-22T09:15:30.123456789Z stdout F server started
