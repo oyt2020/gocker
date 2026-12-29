@@ -16,6 +16,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/oyt2020/gocker/pkg/util"
 )
 
 const (
@@ -46,7 +48,7 @@ func (processLauncher) Launch(ctx context.Context, id, logPath string) error {
 		return err
 	}
 
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	logFile, err := util.OpenPrivateAppend(logPath)
 	if err != nil {
 		return fmt.Errorf("open shim log: %w", err)
 	}

@@ -89,6 +89,19 @@ func launch(t *testing.T) (pid int, logPath string) {
 	return pid, logPath
 }
 
+// shim.log에는 진단 정보가 남으므로 소유자만 읽을 수 있어야 한다
+func TestShimLog_Private(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0))
+	_, path := launch(t)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Fatalf("shim.log mode=%#o, want 0600", mode)
+	}
+}
+
 func field(t *testing.T, logPath, name string) int {
 	t.Helper()
 	for _, f := range strings.Fields(readLog(t, logPath)) {

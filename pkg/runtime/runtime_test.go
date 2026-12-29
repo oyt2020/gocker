@@ -1923,6 +1923,38 @@ func TestShim_ReportsLostOutput(t *testing.T) {
 	}
 }
 
+// container.log에는 애플리케이션의 출력이 그대로 남으므로 소유자만 읽을 수 있어야 한다. umask와 상관없고, 이미 있던 파일도 마찬가지다.
+func TestContainerLog_Private(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0))
+
+	readable := unpackFunc(func(dir string) error {
+		return os.WriteFile(filepath.Join(filepath.Dir(dir), bundle.LogFileName), nil, 0666)
+	})
+	for name, rootfs := range map[string]RootFSSource{"new": nil, "existing": readable} {
+		t.Run(name, func(t *testing.T) {
+			e := liveShimEnv(t, nil)
+			e.runc.output = "hello\n"
+			id := e.runDetached(t, CreateOptions{RootFS: rootfs})
+			info, err := os.Stat(e.layout.LogFilePath(id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := info.Mode().Perm(); mode != 0600 {
+				t.Fatalf("container.log mode=%#o, want 0600", mode)
+			}
+
+			e.shimReaper.release(0)
+			if err := e.waitShim(t); err != nil {
+				t.Fatalf("shim: %v", err)
+			}
+			var out bytes.Buffer
+			if err := e.rt.Logs(context.Background(), id, LogOptions{Stdout: &out}); err != nil || out.String() != "hello\n" {
+				t.Fatalf("logs = %q, %v; the owner must be able to read them", out.String(), err)
+			}
+		})
+	}
+}
+
 // 출력을 기록할 수 없으면 컨테이너를 만들지 않는다
 func TestShim_LogOpenFailureFailsCreate(t *testing.T) {
 	e := liveShimEnv(t, nil)
