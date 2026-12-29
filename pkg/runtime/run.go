@@ -118,7 +118,7 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 	// Run이 만든 것은 생성이나 시작에 실패하면 createAndStart가 정리한다. detach면 컨테이너가 끝날 때 shim이 지운다.
 	if opts.AutoRemove {
 		defer func() {
-			if cErr := r.cleanup(id); cErr != nil {
+			if cErr := r.cleanup(fg.meta); cErr != nil {
 				err = errors.Join(err, cErr)
 			}
 		}()
@@ -129,7 +129,7 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 		return result, exit.err
 	}
 	result.ExitCode = exit.code
-	return result, r.recordExit(id, exit)
+	return result, r.recordExit(fg.meta, exit)
 }
 
 // foreground 포그라운드 run이 직접 맡은 컨테이너. detach면 shim이 맡으므로 비어 있다.
@@ -137,6 +137,7 @@ func (r *runcRuntime) Run(ctx context.Context, opts RunOptions) (result RunResul
 // Run이 값을 가지고 있고, createForeground가 잠금은 잡자마자, 컨테이너는 만들자마자 채운다. 반환값으로 돌려주면
 // 시작하다가 패닉이 났을 때 Run의 defer가 받지 못해, 쥐고 있던 잠금이 풀리지 않는다.
 type foreground struct {
+	meta    *ContainerMetadata // 만든 컨테이너의 레코드. 생성에 실패했으면 nil
 	proc    containerProcess
 	release func() // 컨테이너를 맡고 있다는 표시인 잠금(shim.lock)을 푼다. 아직 쥐지 않았으면 nil
 }
@@ -205,7 +206,8 @@ func (r *runcRuntime) createAndStartInLock(ctx context.Context, opts RunOptions,
 //
 // shim처럼 컨테이너를 맡고 있다는 표시로 shim.lock을 쥔다. Run은 종료 코드를 기록하고 --rm이면 지운 다음 fg.release로 푼다.
 func (r *runcRuntime) createForeground(ctx context.Context, opts RunOptions, stdin *os.File, fg *foreground) error {
-	_, err := r.createLocked(ctx, opts.CreateOptions, func() (err error) {
+	var err error
+	fg.meta, err = r.createLocked(ctx, opts.CreateOptions, func() (err error) {
 		if fg.release, err = shim.Hold(r.bundleMgr.Layout().ShimLockPath(opts.ID)); err != nil {
 			return err
 		}
@@ -322,49 +324,61 @@ func signalChild(child reaper.Child, name string) error {
 	return child.Signal(sig)
 }
 
-// recordExit : 수거한 종료 코드와 종료 시각을 레코드에 남기고 STOPPED로 전환한다.
-// 기다리는 사이 다른 gocker 프로세스가 컨테이너를 삭제했다면 남길 곳이 없으므로 아무것도 하지 않는다.
-func (r *runcRuntime) recordExit(id string, exit containerExit) (err error) {
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("record exit code: %w", err)
-		}
-	}()
-
-	unlock, err := r.store.Lock(id)
+// withOwn : 이 프로세스가 맡은 컨테이너 own의 잠금을 잡고, 지금의 레코드를 do에 넘긴다.
+//
+// 기다리는 사이 다른 gocker 프로세스가 컨테이너를 삭제했다면 할 일이 없으므로 do를 부르지 않는다. 그 뒤에 같은 ID로 다른 컨테이너가
+// 만들어졌을 때도 마찬가지다 (sameContainer). ID만 보면 남의 컨테이너를 고치거나 지우게 된다.
+func (r *runcRuntime) withOwn(own *ContainerMetadata, do func(current *ContainerMetadata) error) error {
+	unlock, err := r.store.Lock(own.ID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	meta, err := r.store.Get(id)
+	current, err := r.store.Get(own.ID)
+	if err == nil {
+		err = sameContainer(own, current)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-
-	// RUNNING → STOPPED. 그 사이 stop이 먼저 STOPPED로 바꿨어도(같은 상태로의 전환) 종료 코드는 채운다.
-	if err := meta.TransitionTo(StateStopped); err != nil {
-		return err
-	}
-	// 시작하지 않은 컨테이너라면 끝난 것은 사용자의 명령이 아니라 시작을 기다리던 runc다. 그 종료 코드는 뜻이 없으므로 남기지 않는다.
-	if !meta.StartedAt.IsZero() {
-		meta.ExitCode = &exit.code
-		meta.FinishedAt = exit.at
-	}
-	return r.store.Put(meta)
+	return do(current)
 }
 
-// cleanup : 이 프로세스가 맡은 컨테이너를 강제로 지운다 (--rm). 이미 없으면(다른 gocker가 지움) 할 일이 없다.
-// 호출자의 ctx가 취소된 뒤에도 정리는 끝까지 해야 하므로 별도의 컨텍스트를 쓴다.
-func (r *runcRuntime) cleanup(id string) error {
-	err := r.removeOwn(context.Background(), id, true)
-	if err == nil || errors.Is(err, store.ErrNotFound) {
-		return nil
+// recordExit : 이 프로세스가 맡은 컨테이너의 종료 코드와 종료 시각을 레코드에 남기고 STOPPED로 전환한다. 이미 지워졌으면 할 일이 없다.
+func (r *runcRuntime) recordExit(own *ContainerMetadata, exit containerExit) error {
+	err := r.withOwn(own, func(meta *ContainerMetadata) error {
+		// RUNNING → STOPPED. 그 사이 stop이 먼저 STOPPED로 바꿨어도(같은 상태로의 전환) 종료 코드는 채운다.
+		if err := meta.TransitionTo(StateStopped); err != nil {
+			return err
+		}
+		// 시작하지 않은 컨테이너라면 끝난 것은 사용자의 명령이 아니라 시작을 기다리던 runc다. 그 종료 코드는 뜻이 없으므로 남기지 않는다.
+		if !meta.StartedAt.IsZero() {
+			meta.ExitCode = &exit.code
+			meta.FinishedAt = exit.at
+		}
+		return r.store.Put(meta)
+	})
+	if err != nil {
+		return fmt.Errorf("record exit code: %w", err)
 	}
-	return cleanupError(id, err)
+	return nil
+}
+
+// cleanup : 이 프로세스가 맡은 컨테이너를 강제로 지운다 (--rm). 이미 지워졌으면 할 일이 없다.
+// remove를 쓰면 맡은 프로세스, 즉 자기 자신을 기다리게 되므로 지우는 부분만 실행한다.
+// 호출자의 ctx가 취소된 뒤에도 정리는 끝까지 해야 하므로 별도의 컨텍스트를 쓴다.
+func (r *runcRuntime) cleanup(own *ContainerMetadata) error {
+	err := r.withOwn(own, func(*ContainerMetadata) error {
+		return r.removeLocked(context.Background(), own.ID, true)
+	})
+	if err != nil {
+		return cleanupError(own.ID, err)
+	}
+	return nil
 }
 
 func cleanupError(id string, err error) error {

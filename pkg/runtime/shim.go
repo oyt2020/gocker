@@ -48,7 +48,9 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	if readyErr := ready(err); readyErr != nil && err == nil {
 		// 결과를 받기 전에 gocker가 죽었다. 컨테이너 ID를 받은 사람이 없어 시작될 일도 없으므로 runc 컨테이너를 지운다.
 		// 레코드와 번들은 "만들다 만 컨테이너"로 남아 rm으로 정리할 수 있다.
-		err = errors.Join(fmt.Errorf("report to gocker: %w", readyErr), r.deleteRunc(context.Background(), id, true))
+		err = errors.Join(fmt.Errorf("report to gocker: %w", readyErr), r.withOwn(meta, func(*ContainerMetadata) error {
+			return r.deleteRunc(context.Background(), id, true)
+		}))
 	}
 	if err != nil {
 		return err
@@ -60,9 +62,9 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	}
 	// 남은 출력을 먼저 옮긴다. 그래야 종료 코드가 보이는 순간에는 container.log도 완성되어 있다.
 	err = proc.closeOutput()
-	err = errors.Join(r.recordExit(id, exit), err)
+	err = errors.Join(r.recordExit(meta, exit), err)
 	if meta.AutoRemove {
-		err = errors.Join(err, r.cleanup(id))
+		err = errors.Join(err, r.cleanup(meta))
 	}
 	// 할 일을 모두 마친 뒤에 알린다. 그래서 attach가 끝났을 때는 종료 코드가 기록되어 있고, --rm이면 컨테이너가 지워져 있다.
 	users.Finish(exit.code)

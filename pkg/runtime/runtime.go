@@ -451,16 +451,6 @@ func (r *runcRuntime) remove(ctx context.Context, id string, force bool) error {
 	return r.endContainer(ctx, id, func() error { return r.removeLocked(ctx, id, force) })
 }
 
-// removeOwn : 이 프로세스가 맡은 컨테이너를 지운다. remove를 쓰면 맡은 프로세스, 즉 자기 자신을 기다리게 되므로 지우는 부분만 실행한다.
-func (r *runcRuntime) removeOwn(ctx context.Context, id string, force bool) error {
-	unlock, err := r.store.Lock(id)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return r.removeLocked(ctx, id, force)
-}
-
 func (r *runcRuntime) removeLocked(ctx context.Context, id string, force bool) error {
 	meta, err := r.get(ctx, id)
 	if err != nil {
