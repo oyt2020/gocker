@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/oyt2020/gocker/pkg/logs"
+	"github.com/oyt2020/gocker/pkg/store"
 	"github.com/oyt2020/gocker/pkg/util/ptytest"
 )
 
@@ -341,6 +342,28 @@ func TestAttach_Refused(t *testing.T) {
 			t.Fatalf("err = %v, want ErrNotAttachable", err)
 		}
 	})
+}
+
+// 정확한 ID에만 붙는다. 사라진 컨테이너의 ID를 이름으로 쓰는 컨테이너나, 접두어와 이름이 같은 컨테이너에 대신 붙지 않는다.
+func TestAttach_RequiresExactID(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const gone = "aabbccddeeff"
+	id := e.runDetached(t, CreateOptions{ID: "aabbcc000000", Name: gone, Terminal: true})
+	if meta, err := e.rt.Get(context.Background(), gone); err != nil || meta.ID != id {
+		t.Fatalf("get = %+v, %v; other commands must still find the container by name", meta, err)
+	}
+
+	for _, ref := range []string{gone, id[:6], ""} {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		result, err := e.rt.Attach(ctx, ref, AttachOptions{Stdin: strings.NewReader("typed for another container\r"), Stdout: io.Discard, Stderr: io.Discard})
+		cancel()
+		if err == nil {
+			t.Errorf("attach %q = %+v, want an error", ref, result)
+		}
+		if ref == gone && !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("attach %q: error = %v, want ErrNotFound", ref, err)
+		}
+	}
 }
 
 // 붙을 소켓을 만들 수 없으면 컨테이너를 만들지 않는다

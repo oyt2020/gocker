@@ -53,7 +53,8 @@ func (d *Dispatcher) handleAttach(ctx context.Context, args []string) error {
 		opts.TerminalSizes = terminalSizes(os.Stdout, os.Stdin)
 		restore = makeRawTerminal(os.Stdin)
 	}
-	result, err := d.rt.Attach(ctx, target, opts)
+	// 이름이 아니라 위에서 찾은 컨테이너의 ID로 붙는다. 그 사이에 이름이 다른 컨테이너의 것이 되었을 수 있다
+	result, err := d.rt.Attach(ctx, meta.ID, opts)
 	restore()
 
 	switch {
