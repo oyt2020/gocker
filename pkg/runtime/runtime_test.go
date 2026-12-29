@@ -168,7 +168,7 @@ type fakeReaper struct {
 	exitCode int
 	waitErr  error
 
-	runc *fakeRunc // Signal로 보낸 신호를 받을 컨테이너
+	runc *fakeRunc // signal로 보낸 신호를 받을 컨테이너
 
 	// running이 nil이 아니면 Wait는 release로 닫힐 때까지 반환하지 않는다 (실행 중인 컨테이너를 흉내)
 	running     chan struct{}
@@ -202,7 +202,18 @@ func (f *fakeReaper) Adopt() error {
 	return nil
 }
 
-func (f *fakeReaper) Wait(ctx context.Context, pid int) (int, error) {
+func (f *fakeReaper) Child(pid int) (reaper.Child, error) { return fakeChild{f, pid}, nil }
+
+// fakeChild : fakeReaper가 맡은 컨테이너의 init 프로세스
+type fakeChild struct {
+	reaper *fakeReaper
+	pid    int
+}
+
+func (c fakeChild) Wait(ctx context.Context) (int, error) { return c.reaper.wait(ctx, c.pid) }
+func (c fakeChild) Signal(sig syscall.Signal) error       { return c.reaper.signal(c.pid, sig) }
+
+func (f *fakeReaper) wait(ctx context.Context, pid int) (int, error) {
 	f.mu.Lock()
 	f.waited = append(f.waited, pid)
 	running := f.running
@@ -224,7 +235,7 @@ func (f *fakeReaper) Wait(ctx context.Context, pid int) (int, error) {
 	return f.exitCode, nil
 }
 
-func (f *fakeReaper) Signal(pid int, sig syscall.Signal) error {
+func (f *fakeReaper) signal(pid int, sig syscall.Signal) error {
 	if pid != fakeInitPid {
 		return fmt.Errorf("signal sent to pid %d, want the container init %d", pid, fakeInitPid)
 	}
@@ -807,6 +818,50 @@ func TestRun_CancelStillRunningAfterSigkillIsError(t *testing.T) {
 	}
 	assertEvents(t, e, "signal:SIGTERM", "signal:SIGKILL")
 	e.assertStored(t, res.ID, StateRunning)
+}
+
+// signalRecorder : 받은 신호를 기록하기만 하는 프로세스
+type signalRecorder struct {
+	reaper.Child
+	signals  []syscall.Signal
+	onSignal func()
+}
+
+func (c *signalRecorder) Signal(sig syscall.Signal) error {
+	c.signals = append(c.signals, sig)
+	if c.onSignal != nil {
+		c.onSignal()
+	}
+	return nil
+}
+
+// 취소와 컨테이너의 종료가 겹치면, 이미 수거한 프로세스에는 신호를 보내지 않고 원래 종료 결과를 반환한다
+func TestTerminate_AfterReap(t *testing.T) {
+	want := containerExit{code: 3, at: time.Now()}
+
+	t.Run("before the first signal", func(t *testing.T) {
+		e := newTestEnv(t)
+		child := &signalRecorder{}
+		exited := make(chan containerExit, 1)
+		exited <- want
+		exit := e.rt.(*runcRuntime).terminate("aabbccddeeff", child, exited, time.Second)
+		if exit != want || len(child.signals) != 0 {
+			t.Fatalf("exit=%+v signals=%v, want %+v without any signal", exit, child.signals, want)
+		}
+	})
+
+	// 유예 시간이 다 된 순간에 이미 끝나 있으면 SIGKILL을 보내지 않는다. select는 준비된 것 중 하나를 무작위로 고르므로 여러 번 확인한다.
+	t.Run("as the grace period ends", func(t *testing.T) {
+		e := newTestEnv(t)
+		for range 50 {
+			exited := make(chan containerExit, 2) // 신호를 한 번 더 보내도 멈추지 않고 실패하도록 여유를 둔다
+			child := &signalRecorder{onSignal: func() { exited <- want }}
+			exit := e.rt.(*runcRuntime).terminate("aabbccddeeff", child, exited, 0)
+			if exit != want || len(child.signals) != 1 || child.signals[0] != syscall.SIGTERM {
+				t.Fatalf("exit=%+v signals=%v, want %+v after only SIGTERM", exit, child.signals, want)
+			}
+		}
+	})
 }
 
 // 취소되지 않으면 신호를 보내지 않는다 (스스로 끝난 컨테이너의 종료 코드를 그대로 반환)
