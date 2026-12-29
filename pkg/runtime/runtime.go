@@ -43,7 +43,7 @@ type CreateOptions struct {
 
 // ContainerRuntime 컨테이너 라이프사이클 관리 인터페이스 (CLI에 대한 API 경계)
 // 터미널 제어(raw 모드 등)는 호출자(CLI)의 책임이며, 런타임은 주입받은 스트림만 사용한다.
-// ref는 컨테이너 참조(전체 ID / ID 접두어 / 이름)이며, 전체 ID로의 해석은 런타임이 한다 (resolve.go). id는 전체 ID다.
+// ref는 컨테이너 참조(전체 ID / ID 접두어 / 이름)이며, 전체 ID로의 해석은 런타임이 한다 (resolve.go).
 type ContainerRuntime interface {
 	Create(ctx context.Context, opts CreateOptions) (*ContainerMetadata, error)
 	Start(ctx context.Context, ref string) error
@@ -53,7 +53,7 @@ type ContainerRuntime interface {
 	List(ctx context.Context, all bool) ([]*ContainerMetadata, error)
 	Get(ctx context.Context, ref string) (*ContainerMetadata, error)
 	Logs(ctx context.Context, ref string, opts LogOptions) error
-	Attach(ctx context.Context, id string, opts AttachOptions) (AttachResult, error)
+	Attach(ctx context.Context, target *ContainerMetadata, opts AttachOptions) (AttachResult, error)
 	// Shim : 백그라운드 컨테이너를 맡는 shim 프로세스의 본체 (shim.go). 사용자가 부르는 기능이 아니다.
 	Shim(ctx context.Context, id string, ready func(error) error) error
 }

@@ -127,6 +127,16 @@ func TestRun_TerminalFollowsUserTerminal(t *testing.T) {
 	}
 }
 
+// find : 붙기 전에 컨테이너를 찾는다 (CLI가 하는 일)
+func (e *testEnv) find(t *testing.T, ref string) *ContainerMetadata {
+	t.Helper()
+	meta, err := e.rt.Get(context.Background(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return meta
+}
+
 // attached : 붙어 있는 사용자 한 명
 type attached struct {
 	stdout, stderr screen
@@ -139,6 +149,7 @@ type attached struct {
 
 func (e *testEnv) attach(t *testing.T, id string) *attached {
 	t.Helper()
+	target := e.find(t, id)
 	ctx, cancel := context.WithCancel(context.Background())
 	stdin, keyboard := io.Pipe()
 	a := &attached{keyboard: keyboard, sizes: make(chan TerminalSize, 1), leave: cancel, result: make(chan AttachResult, 1)}
@@ -146,7 +157,7 @@ func (e *testEnv) attach(t *testing.T, id string) *attached {
 	t.Cleanup(func() { cancel(); _ = keyboard.Close() })
 	go func() {
 		var result AttachResult
-		result, a.err = e.rt.Attach(ctx, id, AttachOptions{
+		result, a.err = e.rt.Attach(ctx, target, AttachOptions{
 			Stdin: stdin, TerminalSizes: a.sizes, Stdout: &a.stdout, Stderr: &a.stderr,
 		})
 		a.result <- result
@@ -295,7 +306,7 @@ func TestAttach_WaitsForOutputInProgress(t *testing.T) {
 		written.Store(true)
 		return len(p), nil
 	})
-	if result, err := e.rt.Attach(ctx, id, AttachOptions{Stdout: slow, Stderr: slow}); err != nil || !result.Detached {
+	if result, err := e.rt.Attach(ctx, e.find(t, id), AttachOptions{Stdout: slow, Stderr: slow}); err != nil || !result.Detached {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
 	if !written.Load() {
@@ -308,7 +319,7 @@ func TestAttach_ReaderGone(t *testing.T) {
 	e := liveShimEnv(t, nil)
 	id := e.runTalking(t)
 	gone := writerFunc(func([]byte) (int, error) { return 0, syscall.EPIPE })
-	result, err := e.rt.Attach(context.Background(), id, AttachOptions{Stdout: gone, Stderr: gone})
+	result, err := e.rt.Attach(context.Background(), e.find(t, id), AttachOptions{Stdout: gone, Stderr: gone})
 	if err != nil || !result.Detached {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
@@ -323,14 +334,14 @@ func TestAttach_Refused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.rt.Attach(ctx, meta.ID, AttachOptions{}); !errors.Is(err, ErrNotRunning) {
+		if _, err := e.rt.Attach(ctx, meta, AttachOptions{}); !errors.Is(err, ErrNotRunning) {
 			t.Fatalf("err = %v, want ErrNotRunning", err)
 		}
 	})
 	t.Run("ended", func(t *testing.T) {
 		e := newTestEnv(t)
 		id := e.runDetached(t)
-		if _, err := e.rt.Attach(ctx, id, AttachOptions{}); !errors.Is(err, ErrNotRunning) {
+		if _, err := e.rt.Attach(ctx, e.find(t, id), AttachOptions{}); !errors.Is(err, ErrNotRunning) {
 			t.Fatalf("err = %v, want ErrNotRunning", err)
 		}
 	})
@@ -338,7 +349,7 @@ func TestAttach_Refused(t *testing.T) {
 		e := newTestEnv(t)
 		e.runc.keepRunning = true
 		id := e.runDetached(t)
-		if _, err := e.rt.Attach(ctx, id, AttachOptions{}); !errors.Is(err, ErrNotAttachable) {
+		if _, err := e.rt.Attach(ctx, e.find(t, id), AttachOptions{}); !errors.Is(err, ErrNotAttachable) {
 			t.Fatalf("err = %v, want ErrNotAttachable", err)
 		}
 	})
@@ -355,13 +366,94 @@ func TestAttach_RequiresExactID(t *testing.T) {
 
 	for _, ref := range []string{gone, id[:6], ""} {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		result, err := e.rt.Attach(ctx, ref, AttachOptions{Stdin: strings.NewReader("typed for another container\r"), Stdout: io.Discard, Stderr: io.Discard})
+		result, err := e.rt.Attach(ctx, &ContainerMetadata{ID: ref}, AttachOptions{Stdin: strings.NewReader("typed for another container\r"), Stdout: io.Discard, Stderr: io.Discard})
 		cancel()
 		if err == nil {
 			t.Errorf("attach %q = %+v, want an error", ref, result)
 		}
 		if ref == gone && !errors.Is(err, store.ErrNotFound) {
 			t.Errorf("attach %q: error = %v, want ErrNotFound", ref, err)
+		}
+	}
+}
+
+// afterFirstGet : 레코드를 처음 읽은 직후에 after를 부르는 저장소. 그때 끼어든 다른 gocker 프로세스를 흉내 낸다.
+type afterFirstGet struct {
+	store.ContainerStore
+	after func()
+}
+
+func (s *afterFirstGet) Get(id string) (*ContainerMetadata, error) {
+	meta, err := s.ContainerStore.Get(id)
+	if f := s.after; f != nil {
+		s.after = nil
+		f()
+	}
+	return meta, err
+}
+
+// keyboard : 읽은 횟수를 세는 표준 입력
+type keyboard struct {
+	io.Reader
+	reads atomic.Int32
+}
+
+func (k *keyboard) Read(p []byte) (int, error) {
+	k.reads.Add(1)
+	return k.Reader.Read(p)
+}
+
+// 찾아 둔 컨테이너 A가 사라지고 같은 전체 ID로 B가 만들어지면, 이름이 같든 다르든 B에 붙지 않고 표준 입력도 읽지 않는다.
+// 레코드를 읽고 소켓에 접속하기 전에 바뀌는 경우도 마찬가지다.
+func TestAttach_ReusedID(t *testing.T) {
+	const id = "aabbcc001122"
+	for _, when := range []string{"before attach", "before connecting"} {
+		for _, name := range []string{"box", "other"} {
+			t.Run(when+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				e := liveShimEnv(t, nil)
+				e.runDetached(t, CreateOptions{ID: id, Name: "box", Terminal: true})
+				a := e.find(t, "box")
+
+				var slave func() *os.File
+				replace := func() {
+					time.AfterFunc(20*time.Millisecond, func() { e.shimReaper.release(137) }) // runc delete -f로 죽은 프로세스
+					if err := e.rt.Delete(ctx, id, true); err != nil {
+						t.Fatalf("delete A: %v", err)
+					}
+					if err := e.waitShim(t); err != nil {
+						t.Fatalf("shim of A: %v", err)
+					}
+					e.shimReaper.releaseOnce = sync.Once{}
+					e.shimReaper.keepRunning()
+					slave = e.useRealPTY(t)
+					e.runc.holdOutput = true // B의 터미널은 B가 끝날 때까지 열려 있다
+					e.runDetached(t, CreateOptions{ID: id, Name: name, Terminal: true})
+				}
+				if when == "before attach" {
+					replace()
+				} else {
+					e.rt.(*runcRuntime).store = &afterFirstGet{e.store, replace}
+				}
+
+				stdin := &keyboard{Reader: strings.NewReader("typed for A\n")}
+				wait, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				result, err := e.rt.Attach(wait, a, AttachOptions{Stdin: stdin, Stdout: io.Discard, Stderr: io.Discard})
+				if !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("attach = %+v, %v; want ErrNotFound", result, err)
+				}
+				if n := stdin.reads.Load(); n != 0 {
+					t.Errorf("stdin was read %d times", n)
+				}
+
+				// B는 그대로 실행 중이고, B를 찾아서 붙으면 그 입력이 첫 줄이다
+				user := e.attach(t, id)
+				go func() { _, _ = io.WriteString(user.keyboard, "typed for B\n") }()
+				if line := readLine(t, slave()); line != "typed for B\n" {
+					t.Errorf("B read %q first", line)
+				}
+			})
 		}
 	}
 }
