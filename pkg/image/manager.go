@@ -19,6 +19,9 @@ import (
 // ErrNotFound 로컬 저장소에 이미지가 없다
 var ErrNotFound = errors.New("image not found")
 
+// ErrChanged 지우려고 찾은 이미지가 그 사이에 다른 pull로 바뀌었다
+var ErrChanged = errors.New("the image was updated in the meantime")
+
 // minIDPrefix 이미지 ID로 지정할 때 필요한 최소 글자 수
 const minIDPrefix = 4
 
@@ -31,6 +34,7 @@ type Manager interface {
 	// List : 저장된 이미지를 이름순으로 반환한다
 	List() ([]Image, error)
 	// Remove : 이름 또는 이미지 ID(앞부분)로 이미지를 지운다. 다른 이미지가 함께 쓰는 레이어는 남긴다.
+	// 찾은 뒤에 다른 pull이 그 이름을 새 이미지로 바꿨으면 아무것도 지우지 않고 ErrChanged를 반환한다.
 	Remove(target string) (RemoveResult, error)
 }
 
@@ -121,7 +125,8 @@ func (m *manager) Remove(target string) (RemoveResult, error) {
 	if err != nil {
 		return RemoveResult{}, err
 	}
-	if err := m.store.Untag(img.Name); err != nil {
+	// 찾은 이미지일 때만 지운다. 그 사이에 다른 pull이 같은 이름을 새 이미지로 바꿨을 수 있다
+	if err := m.store.Untag(img.Name, img.Manifest.Digest); err != nil {
 		return RemoveResult{}, err
 	}
 	freed, err := m.store.Prune()

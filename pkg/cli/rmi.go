@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+
+	"github.com/oyt2020/gocker/pkg/image"
 )
 
 func (d *Dispatcher) handleRmi(_ context.Context, args []string) error {
@@ -31,6 +34,9 @@ func (d *Dispatcher) handleRmi(_ context.Context, args []string) error {
 
 	for _, target := range targets {
 		result, err := d.images.Remove(target)
+		if errors.Is(err, image.ErrChanged) {
+			return fmt.Errorf("이미지 %q을(를) 찾은 뒤에 다른 pull이 새 이미지로 바꿔서 삭제하지 않았습니다. 'gocker images'로 확인한 뒤 다시 시도하세요", target)
+		}
 		if err != nil {
 			return fmt.Errorf("이미지 %q 삭제 실패: %w", target, err)
 		}
