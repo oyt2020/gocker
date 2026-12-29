@@ -10,6 +10,7 @@ import (
 
 	"github.com/moby/sys/signal"
 
+	"github.com/oyt2020/gocker/pkg/reaper"
 	"github.com/oyt2020/gocker/pkg/shim"
 	"github.com/oyt2020/gocker/pkg/store"
 )
@@ -236,11 +237,15 @@ type containerExit struct {
 // 남고 종료 코드도 잃는다. 이 경우에도 반환값은 컨테이너의 실제 종료 코드이며, 취소 자체는 에러로 보고하지 않는다.
 // grace는 취소되었을 때 종료 신호를 보내고 SIGKILL로 넘어가기 전까지 기다리는 시간이다.
 func (r *runcRuntime) waitForExit(ctx context.Context, id string, pid int, grace time.Duration) containerExit {
+	child, err := r.reaper.Child(pid) // 수거하기 전에 잡아 둔다. 그래야 수거한 뒤에 신호를 보내도 다른 프로세스에 가지 않는다
+	if err != nil {
+		return containerExit{err: fmt.Errorf("wait container process: %w", err)}
+	}
 	// wait는 ctx와 무관하게 끝까지 유지한다. 종료 상태는 한 번만 수거할 수 있으므로, 취소되었다고 wait를 버리면
 	// 그 뒤에 컨테이너를 멈추더라도 종료 코드를 얻을 방법이 없다.
 	exited := make(chan containerExit, 1)
 	go func() {
-		code, err := r.reaper.Wait(context.Background(), pid)
+		code, err := child.Wait(context.Background())
 		exited <- containerExit{code, time.Now().UTC(), err}
 	}()
 
@@ -248,7 +253,7 @@ func (r *runcRuntime) waitForExit(ctx context.Context, id string, pid int, grace
 	select {
 	case exit = <-exited:
 	case <-ctx.Done():
-		exit = r.terminate(id, pid, exited, grace)
+		exit = r.terminate(id, child, exited, grace)
 	}
 	if exit.err != nil {
 		exit.err = fmt.Errorf("wait container process: %w", exit.err)
@@ -262,41 +267,59 @@ func (r *runcRuntime) waitForExit(ctx context.Context, id string, pid int, grace
 // stop과 달리 runc를 쓰지 않는다. 이 프로세스가 컨테이너의 부모이므로 exited(wait 결과)가 종료 순간을 정확히 알려주고, 신호도 직접
 // 보낼 수 있다. 직접 보내는 것은 꼭 필요하다: systemd는 세션이나 시스템을 정리할 때 이 프로세스가 속한 cgroup 전체에 SIGTERM을
 // 보내므로, 그때 새로 실행한 `runc kill`은 신호를 전하기 전에 죽을 수 있다. 그러면 컨테이너가 정리할 기회 없이 SIGKILL로 끝난다.
-func (r *runcRuntime) terminate(id string, pid int, exited <-chan containerExit, grace time.Duration) containerExit {
+//
+// 취소와 컨테이너의 종료가 겹칠 수 있다. 신호를 보내기 전마다 이미 끝났는지 확인하고, 확인한 직후에 끝나는 경우는 child가 막아 준다.
+func (r *runcRuntime) terminate(id string, child reaper.Child, exited <-chan containerExit, grace time.Duration) containerExit {
+	if exit, ok := exitWithin(exited, 0); ok {
+		return exit
+	}
+
 	// 신호 전송이 실패해도 멈추지 않는다: 종료 신호를 못 보냈으면 바로 SIGKILL로 넘어가고,
 	// 끝내 종료를 확인하지 못했을 때 그 원인으로 함께 보고한다.
 	stopSignal := store.DefaultStopSignal
 	if meta, err := r.store.Get(id); err == nil {
 		stopSignal = meta.TerminationSignal()
 	}
-	termErr := r.signalInit(pid, stopSignal)
-	if termErr == nil {
-		select {
-		case exit := <-exited:
-			return exit
-		case <-time.After(grace):
-		}
+	termErr := signalChild(child, stopSignal)
+	if termErr != nil {
+		grace = 0
+	}
+	if exit, ok := exitWithin(exited, grace); ok {
+		return exit
 	}
 
-	killErr := r.signalInit(pid, "SIGKILL")
-	select {
-	case exit := <-exited:
+	killErr := signalChild(child, "SIGKILL")
+	if exit, ok := exitWithin(exited, r.killWaitTimeout); ok {
 		return exit
-	case <-time.After(r.killWaitTimeout):
-		return containerExit{err: errors.Join(
-			fmt.Errorf("container %q is still running %s after SIGKILL", id, r.killWaitTimeout),
-			termErr, killErr,
-		)}
+	}
+	return containerExit{err: errors.Join(
+		fmt.Errorf("container %q is still running %s after SIGKILL", id, r.killWaitTimeout),
+		termErr, killErr,
+	)}
+}
+
+// exitWithin : timeout 안에 컨테이너가 끝나면 그 결과를 반환한다. 끝난 것과 시간이 다 된 것이 겹치면 끝난 것으로 본다.
+func exitWithin(exited <-chan containerExit, timeout time.Duration) (exit containerExit, ok bool) {
+	select {
+	case exit = <-exited:
+		return exit, true
+	case <-time.After(timeout):
+	}
+	select {
+	case exit = <-exited:
+		return exit, true
+	default:
+		return containerExit{}, false
 	}
 }
 
-// signalInit : 이 프로세스가 맡은 컨테이너의 init 프로세스에 직접 신호를 보낸다. name은 레코드의 stopSignal처럼 이름이나 번호다.
-func (r *runcRuntime) signalInit(pid int, name string) error {
+// signalChild : 이 프로세스가 맡은 컨테이너의 init 프로세스에 직접 신호를 보낸다. name은 레코드의 stopSignal처럼 이름이나 번호다.
+func signalChild(child reaper.Child, name string) error {
 	sig, err := signal.ParseSignal(name)
 	if err != nil {
 		return fmt.Errorf("stop signal %q: %w", name, err)
 	}
-	return r.reaper.Signal(pid, sig)
+	return child.Signal(sig)
 }
 
 // recordExit : 수거한 종료 코드와 종료 시각을 레코드에 남기고 STOPPED로 전환한다.
