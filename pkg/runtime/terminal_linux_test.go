@@ -417,13 +417,18 @@ func TestAttach_ReusedID(t *testing.T) {
 
 				var slave func() *os.File
 				replace := func() {
-					time.AfterFunc(20*time.Millisecond, func() { e.shimReaper.release(137) }) // runc delete -f로 죽은 프로세스
+					released := make(chan struct{})
+					time.AfterFunc(20*time.Millisecond, func() { // runc delete -f로 죽은 프로세스
+						e.shimReaper.release(137)
+						close(released)
+					})
 					if err := e.rt.Delete(ctx, id, true); err != nil {
 						t.Fatalf("delete A: %v", err)
 					}
 					if err := e.waitShim(t); err != nil {
 						t.Fatalf("shim of A: %v", err)
 					}
+					<-released // 이제 B를 위해 reaper를 다시 준비해도 된다
 					e.shimReaper.releaseOnce = sync.Once{}
 					e.shimReaper.keepRunning()
 					slave = e.useRealPTY(t)
