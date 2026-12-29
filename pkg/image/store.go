@@ -198,25 +198,34 @@ func entryName(desc ocispec.Descriptor) string {
 // blob을 모두 저장한 뒤 마지막에 호출해야 한다. 그래야 목록에 보이는 이미지는 항상 온전하다.
 func (s *Store) Tag(name string, desc ocispec.Descriptor) (previous digest.Digest, err error) {
 	desc.Annotations = map[string]string{ocispec.AnnotationRefName: name}
-	err = s.updateIndex(func(entries []ocispec.Descriptor) []ocispec.Descriptor {
+	err = s.updateIndex(func(entries []ocispec.Descriptor) ([]ocispec.Descriptor, error) {
 		if i := slices.IndexFunc(entries, func(d ocispec.Descriptor) bool { return entryName(d) == name }); i >= 0 {
 			previous = entries[i].Digest
 			entries[i] = desc
-			return entries
+			return entries, nil
 		}
-		return append(entries, desc)
+		return append(entries, desc), nil
 	})
 	return previous, err
 }
 
-// Untag : 이름을 목록에서 뺀다. blob은 지우지 않는다 (Prune 참고). 없는 이름이면 아무 일도 하지 않는다.
-func (s *Store) Untag(name string) error {
-	return s.updateIndex(func(entries []ocispec.Descriptor) []ocispec.Descriptor {
-		return slices.DeleteFunc(entries, func(d ocispec.Descriptor) bool { return entryName(d) == name })
+// Untag : name이 manifest를 가리키고 있을 때만 목록에서 뺀다. blob은 지우지 않는다 (Prune 참고).
+// 다른 매니페스트를 가리키면 호출자가 찾은 뒤에 다른 pull이 바꾼 것이므로, 그대로 두고 ErrChanged를 반환한다. 없는 이름이면 아무 일도 하지 않는다.
+func (s *Store) Untag(name string, manifest digest.Digest) error {
+	return s.updateIndex(func(entries []ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+		i := slices.IndexFunc(entries, func(d ocispec.Descriptor) bool { return entryName(d) == name })
+		if i < 0 {
+			return entries, nil
+		}
+		if entries[i].Digest != manifest {
+			return nil, fmt.Errorf("%s: %w", name, ErrChanged)
+		}
+		return slices.Delete(entries, i, i+1), nil
 	})
 }
 
-func (s *Store) updateIndex(update func([]ocispec.Descriptor) []ocispec.Descriptor) error {
+// updateIndex : index.lock을 쥔 채 목록을 읽고 고쳐 쓴다. update가 에러를 반환하면 아무것도 쓰지 않는다.
+func (s *Store) updateIndex(update func([]ocispec.Descriptor) ([]ocispec.Descriptor, error)) error {
 	unlock, err := s.flock(indexLockFileName, syscall.LOCK_EX)
 	if err != nil {
 		return err
@@ -227,7 +236,9 @@ func (s *Store) updateIndex(update func([]ocispec.Descriptor) []ocispec.Descript
 	if err != nil {
 		return err
 	}
-	entries = update(entries)
+	if entries, err = update(entries); err != nil {
+		return err
+	}
 	slices.SortFunc(entries, func(a, b ocispec.Descriptor) int { return strings.Compare(entryName(a), entryName(b)) })
 
 	if err := s.writeJSON(ocispec.ImageLayoutFile, ocispec.ImageLayout{Version: ocispec.ImageLayoutVersion}); err != nil {

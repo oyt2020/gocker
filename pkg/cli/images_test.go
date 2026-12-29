@@ -17,11 +17,12 @@ import (
 )
 
 type mockImages struct {
-	images   []image.Image
-	pulled   []string
-	platform string
-	pullErr  error
-	removed  []string
+	images    []image.Image
+	pulled    []string
+	platform  string
+	pullErr   error
+	removed   []string
+	removeErr error
 }
 
 func (m *mockImages) Pull(_ context.Context, name string, opts image.PullOptions) (image.PullResult, error) {
@@ -48,6 +49,9 @@ func (m *mockImages) Get(target string) (image.Image, error) {
 }
 
 func (m *mockImages) Remove(target string) (image.RemoveResult, error) {
+	if m.removeErr != nil {
+		return image.RemoveResult{}, m.removeErr
+	}
 	m.removed = append(m.removed, target)
 	return image.RemoveResult{Name: target, Freed: 1024}, nil
 }
@@ -162,6 +166,11 @@ func TestDispatcher_Rmi(t *testing.T) {
 	if !slices.Equal(m.removed, []string{"nginx", "redis"}) || !strings.Contains(out, "1.0 KiB 확보") {
 		t.Errorf("removed %v, output:\n%s", m.removed, out)
 	}
+	m.removeErr = fmt.Errorf("nginx: %w", image.ErrChanged)
+	if err := d.Execute(context.Background(), []string{"rmi", "nginx"}); err == nil || !strings.Contains(err.Error(), "다른 pull") {
+		t.Errorf("rmi of an updated image: %v, want an explanation", err)
+	}
+	m.removeErr = nil
 	if err := d.Execute(context.Background(), []string{"rmi"}); err == nil {
 		t.Error("rmi without arguments should fail")
 	}

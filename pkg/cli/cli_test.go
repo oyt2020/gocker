@@ -22,7 +22,7 @@ type mockRuntime struct {
 	runOpts     []runtime.RunOptions
 	logOpts     map[string]runtime.LogOptions // 대상 → 옵션
 	logsErr     error
-	attachOpts  map[string]runtime.AttachOptions // 대상 → 옵션
+	attachOpts  map[string]runtime.AttachOptions // 대상의 ID → 옵션
 	// connected Run과 Attach가 불렸을 때, 즉 사용자의 터미널이 컨테이너에 연결된 동안 실행한다. 반환한 에러가 그대로 결과가 된다.
 	connected  func(ctx context.Context, sizes <-chan runtime.TerminalSize) error
 	containers []*runtime.ContainerMetadata
@@ -67,11 +67,11 @@ func (m *mockRuntime) Run(ctx context.Context, opts runtime.RunOptions) (runtime
 	return runtime.RunResult{ID: "c0ffee000001"}, m.connect(ctx, opts.TerminalSizes)
 }
 
-func (m *mockRuntime) Attach(ctx context.Context, id string, opts runtime.AttachOptions) (runtime.AttachResult, error) {
+func (m *mockRuntime) Attach(ctx context.Context, target *runtime.ContainerMetadata, opts runtime.AttachOptions) (runtime.AttachResult, error) {
 	if m.attachOpts == nil {
 		m.attachOpts = make(map[string]runtime.AttachOptions)
 	}
-	m.attachOpts[id] = opts
+	m.attachOpts[target.ID] = opts
 	return runtime.AttachResult{}, m.connect(ctx, opts.TerminalSizes)
 }
 

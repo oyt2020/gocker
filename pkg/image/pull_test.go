@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go"
@@ -335,6 +338,101 @@ func TestRemove(t *testing.T) {
 	}
 	if blobs, _ := storedFiles(t, e.store); blobs != 0 {
 		t.Errorf("%d blobs left after removing every image", blobs)
+	}
+}
+
+// waitForLockWaiter : 다른 고루틴이 path의 잠금을 기다리기 시작할 때까지 기다린다
+func waitForLockWaiter(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode := fmt.Sprintf(":%d ", info.Sys().(*syscall.Stat_t).Ino)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		locks, err := os.ReadFile("/proc/locks")
+		if err != nil {
+			t.Skipf("needs /proc/locks: %v", err)
+		}
+		for line := range strings.Lines(string(locks)) {
+			if strings.Contains(line, "->") && strings.Contains(line, inode) { // "->"는 기다리는 쪽이다
+				return
+			}
+		}
+	}
+	t.Fatal("nobody waits for the lock")
+}
+
+// rmi가 이미지를 찾은 뒤 지우기 전에 다른 pull이 같은 이름을 새 이미지로 바꾸면, 새 이미지는 지우지 않고 바뀌었다고 알린다
+func TestRemove_AfterRepull(t *testing.T) {
+	for _, by := range []string{"ID", "name"} {
+		t.Run(by, func(t *testing.T) {
+			e := newPullEnv(t)
+			e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), []byte("old"))
+			a := e.pull(t, "app", "linux/amd64").Image
+			before, err := e.store.Entries()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// B까지 받아 두고 이름만 A로 되돌린다. 받는 동안 A의 레이어가 정리되지 않게 한다.
+			release, err := e.store.Retain()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.srv.AddImage(t, "app", "latest", testImage("linux", "amd64"), []byte("new"))
+			b := e.pull(t, "app", "linux/amd64").Image
+			release()
+			if a.Manifest.Digest == b.Manifest.Digest {
+				t.Fatal("expected a different manifest")
+			}
+			setIndex := func(entries []ocispec.Descriptor) {
+				t.Helper()
+				if err := e.store.writeJSON(ocispec.ImageIndexFile, ocispec.Index{Manifests: entries}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := e.store.Entries()
+			if err != nil {
+				t.Fatal(err)
+			}
+			setIndex(before)
+
+			unlock, err := e.store.flock(indexLockFileName, syscall.LOCK_EX)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := map[string]string{"ID": a.ID.Encoded()[:12], "name": a.Name}[by]
+			removed := make(chan error, 1)
+			go func() {
+				_, err := e.m.Remove(target)
+				removed <- err
+			}()
+			waitForLockWaiter(t, filepath.Join(e.store.dir, indexLockFileName)) // A를 찾았고, 이제 이름을 빼려고 한다
+			setIndex(after)
+			unlock()
+
+			if err := <-removed; !errors.Is(err, ErrChanged) || !strings.Contains(err.Error(), a.Name) {
+				t.Errorf("remove error = %v, want ErrChanged for %s", err, a.Name)
+			}
+			got, err := e.m.Get(b.Name)
+			if err != nil || got.Manifest.Digest != b.Manifest.Digest {
+				t.Fatalf("new tag lost: %s: %v", b.Name, err)
+			}
+			for _, desc := range append(b.Layers, b.Manifest, a.Manifest) { // 충돌이면 정리도 하지 않으므로 A의 것도 남아 있다
+				if has, err := e.store.HasBlob(desc); err != nil || !has {
+					t.Errorf("blob %s was removed: %v", desc.Digest, err)
+				}
+			}
+
+			// 바뀐 것을 확인하고 다시 지우면 지워진다
+			if _, err := e.m.Remove(b.Name); err != nil {
+				t.Errorf("remove the new image: %v", err)
+			}
+			if blobs, _ := storedFiles(t, e.store); blobs != 0 {
+				t.Errorf("%d blobs left", blobs)
+			}
+		})
 	}
 }
 

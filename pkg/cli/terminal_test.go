@@ -278,38 +278,34 @@ func TestBrokenPipeCancels(t *testing.T) {
 	}
 }
 
-// reusedNameRuntime : 처음 조회한 직후에 컨테이너 A가 사라지고, 같은 이름과 ID 접두어로 B를 찾게 되는 런타임
+// reusedNameRuntime : 처음 조회한 직후에 컨테이너 A가 사라지고, 같은 이름과 ID로 만든 B를 찾게 되는 런타임
 type reusedNameRuntime struct {
 	*mockRuntime
-	target string // 이름과 접두어가 지금 가리키는 컨테이너
+	attached *runtime.ContainerMetadata
 }
-
-const reusedBox = "aaaabbbbbbbb" // B. A와 앞의 네 자리가 같다
 
 func (r *reusedNameRuntime) Get(ctx context.Context, ref string) (*runtime.ContainerMetadata, error) {
-	a, err := r.mockRuntime.Get(ctx, r.target)
-	r.target = reusedBox
-	r.containers = []*runtime.ContainerMetadata{{ID: reusedBox, Name: "box", Terminal: true, State: runtime.StateRunning}}
-	return a, err
+	found := r.containers[0]
+	r.containers = []*runtime.ContainerMetadata{{
+		ID: found.ID, Name: found.Name, CreatedAt: found.CreatedAt.Add(time.Second), Terminal: true, State: runtime.StateRunning,
+	}}
+	return found, nil
 }
 
-func (r *reusedNameRuntime) Attach(ctx context.Context, id string, opts runtime.AttachOptions) (runtime.AttachResult, error) {
-	if id != ttyBox { // ID가 아니면 이름이나 접두어로 다시 찾게 된다
-		id = r.target
-	}
-	return r.mockRuntime.Attach(ctx, id, opts)
+func (r *reusedNameRuntime) Attach(ctx context.Context, target *runtime.ContainerMetadata, opts runtime.AttachOptions) (runtime.AttachResult, error) {
+	r.attached = target
+	return r.mockRuntime.Attach(ctx, target, opts)
 }
 
-// 터미널 설정을 확인한 컨테이너에만 붙는다. 그 사이에 이름이나 접두어가 다른 컨테이너를 가리키게 되어도 그쪽에 입력을 보내지 않는다.
+// 터미널 설정을 확인한 바로 그 컨테이너를 런타임에 넘긴다. 무엇으로 지정했든 다시 찾지 않는다.
+// 넘긴 컨테이너가 그 사이에 바뀌었는지는 런타임이 확인한다 (runtime의 TestAttach_ReusedID).
 func TestAttach_NameReused(t *testing.T) {
-	for _, ref := range []string{"box", ttyBox[:4]} {
-		rt := &reusedNameRuntime{mockRuntime: attachable(), target: ttyBox}
+	for _, ref := range []string{"box", ttyBox[:4], ttyBox} {
+		a := &runtime.ContainerMetadata{ID: ttyBox, Name: "box", CreatedAt: time.Now(), Terminal: true, State: runtime.StateRunning}
+		rt := &reusedNameRuntime{mockRuntime: &mockRuntime{containers: []*runtime.ContainerMetadata{a}}}
 		err := NewDispatcher(rt, localImages(), nil).Execute(context.Background(), []string{"attach", ref})
-		if opts, ok := rt.attachOpts[reusedBox]; ok {
-			t.Errorf("attach %s: attached to B: stdin=%t err=%v", ref, opts.Stdin != nil, err)
-		}
-		if _, ok := rt.attachOpts[ttyBox]; !ok {
-			t.Errorf("attach %s: did not try to attach to A, err=%v", ref, err)
+		if err != nil || rt.attached != a {
+			t.Errorf("attach %s: attached to %+v, %v; want the container found first", ref, rt.attached, err)
 		}
 	}
 }

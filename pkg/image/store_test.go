@@ -130,8 +130,14 @@ func TestStore_TagReplacesAndUntagRemoves(t *testing.T) {
 		t.Errorf("unexpected entries: %+v", entries)
 	}
 
+	if err := s.Untag("b", first.Digest); !errors.Is(err, ErrChanged) { // 이전에 가리키던 것
+		t.Fatalf("untag with the previous digest: %v, want ErrChanged", err)
+	}
+	if entries, _ := s.Entries(); len(entries) != 2 {
+		t.Fatalf("a refused untag must not change the index: %+v", entries)
+	}
 	for range 2 { // 없는 이름을 지우는 것도 성공해야 한다
-		if err := s.Untag("b"); err != nil {
+		if err := s.Untag("b", second.Digest); err != nil {
 			t.Fatalf("untag: %v", err)
 		}
 	}
