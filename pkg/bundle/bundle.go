@@ -90,15 +90,18 @@ func (m *bundleManager) openContainersRoot(createIfMissing bool) (*os.Root, erro
 	}
 	if err := makePrivate(root); err != nil {
 		_ = root.Close()
-		return nil, fmt.Errorf("make containers dir private: %w", err)
+		return nil, fmt.Errorf("make %s private: %w", cDir, err)
 	}
 	return root, nil
 }
 
-// makePrivate : 이전 버전이 0755로 만든 폴더에서 다른 사용자의 권한을 없앤다
+// makePrivate : 이전 버전이 0755로 만든 폴더에서 다른 사용자의 권한을 없앤다. 다른 사용자가 소유한 폴더면 바꾸지 않고 거부한다.
 func makePrivate(root *os.Root) error {
 	info, err := root.Stat(".")
 	if err != nil {
+		return err
+	}
+	if err := util.CheckOwner(info); err != nil {
 		return err
 	}
 	if info.Mode().Perm()&0077 == 0 {
