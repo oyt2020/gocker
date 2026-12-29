@@ -72,7 +72,7 @@ flowchart TD
 | [terminal.go](../pkg/runtime/terminal.go) | 사용자의 키 입력과 터미널 크기를 컨테이너의 가상 터미널로 보낸다. 포그라운드 `run`과 `attach`가 함께 쓴다 |
 | [logs.go](../pkg/runtime/logs.go) | `Logs`. 로그를 보여 주고, 컨테이너가 끝날 때까지 따라간다 |
 | [attach.go](../pkg/runtime/attach.go) | `Attach`. 실행 중인 컨테이너에 붙고, 컨테이너가 끝나거나 사용자가 그만둘 때까지 기다린다 |
-| [resolve.go](../pkg/runtime/resolve.go) | 공개 메서드(`Start`, `Stop`, `Delete`, `Get`, `Logs`, `Attach`)와 컨테이너 참조 해석 |
+| [resolve.go](../pkg/runtime/resolve.go) | 공개 메서드(`Start`, `Stop`, `Delete`, `Get`, `Logs`)와 컨테이너 참조 해석 |
 | [rollback.go](../pkg/runtime/rollback.go) | 역순 롤백 추적기 |
 | [state.go](../pkg/runtime/state.go) | `store`의 메타데이터와 상태 타입을 별칭으로 노출 |
 
