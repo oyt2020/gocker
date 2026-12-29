@@ -360,13 +360,15 @@ func TestAttach_RequiresExactID(t *testing.T) {
 	e := liveShimEnv(t, nil)
 	const gone = "aabbccddeeff"
 	id := e.runDetached(t, CreateOptions{ID: "aabbcc000000", Name: gone, Terminal: true})
-	if meta, err := e.rt.Get(context.Background(), gone); err != nil || meta.ID != id {
-		t.Fatalf("get = %+v, %v; other commands must still find the container by name", meta, err)
+	b := e.find(t, gone)
+	if b.ID != id {
+		t.Fatalf("get = %+v; other commands must still find the container by name", b)
 	}
 
 	for _, ref := range []string{gone, id[:6], ""} {
+		// 생성 시각은 B의 것으로 맞춰서, 시각이 달라서가 아니라 ID가 달라서 거부되는지 본다
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		result, err := e.rt.Attach(ctx, &ContainerMetadata{ID: ref}, AttachOptions{Stdin: strings.NewReader("typed for another container\r"), Stdout: io.Discard, Stderr: io.Discard})
+		result, err := e.rt.Attach(ctx, &ContainerMetadata{ID: ref, CreatedAt: b.CreatedAt}, AttachOptions{Stdin: strings.NewReader("typed for another container\r"), Stdout: io.Discard, Stderr: io.Discard})
 		cancel()
 		if err == nil {
 			t.Errorf("attach %q = %+v, want an error", ref, result)
