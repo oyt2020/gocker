@@ -544,16 +544,22 @@ func TestLateEndKeepsReusedID(t *testing.T) {
 	}
 }
 
-// 결과를 받을 gocker가 죽었으면 shim이 runc 컨테이너를 지운다. 이때도 그 사이에 같은 ID로 만든 다른 컨테이너는 지우지 않는다.
-func TestShim_OrphanedShimKeepsReusedID(t *testing.T) {
-	e := liveShimEnv(t, nil)
-	const id = "aabbcc001122"
+// prepare : gocker가 shim을 띄우기 직전까지 만들어 둔 컨테이너 (레코드와 번들)
+func (e *testEnv) prepare(t *testing.T, id string) {
+	t.Helper()
 	if err := e.store.Put(newMetadata(id, CreateOptions{}, e.layout.BundleDir(id))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.bundle.Create(context.Background(), id, nil); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// 결과를 받을 gocker가 죽었으면 shim이 runc 컨테이너를 지운다. 이때도 그 사이에 같은 ID로 만든 다른 컨테이너는 지우지 않는다.
+func TestShim_OrphanedShimKeepsReusedID(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const id = "aabbcc001122"
+	e.prepare(t, id)
 
 	var assertUntouched func()
 	died := errors.New("broken pipe")
@@ -568,6 +574,27 @@ func TestShim_OrphanedShimKeepsReusedID(t *testing.T) {
 		t.Errorf("shim error = %v, want the reason", err)
 	}
 	assertUntouched()
+}
+
+// 레코드가 이미 지워졌으면(runc 컨테이너가 생기기 전에 rm이 끝남) 남은 runc 컨테이너를 찾을 방법이 없으므로 shim이 지운다
+func TestShim_OrphanedShimRemovesUnrecordedContainer(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const id = "aabbcc001122"
+	e.prepare(t, id)
+	died := errors.New("broken pipe")
+	err := e.shims.rt.Shim(context.Background(), id, func(error) error {
+		if err := errors.Join(e.bundle.Delete(id), e.store.Delete(id)); err != nil {
+			t.Fatal(err)
+		}
+		return died
+	})
+	if !errors.Is(err, died) {
+		t.Errorf("shim error = %v, want the reason", err)
+	}
+	if len(e.runc.deleted) != 1 || e.runc.deleted[0] != id {
+		t.Errorf("deleted = %v, want the unrecorded runc container", e.runc.deleted)
+	}
+	e.assertNoTrace(t, id)
 }
 
 // 붙을 소켓을 만들 수 없으면 컨테이너를 만들지 않는다

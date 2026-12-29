@@ -9,6 +9,7 @@ import (
 	"github.com/oyt2020/gocker/pkg/attach"
 	"github.com/oyt2020/gocker/pkg/logs"
 	"github.com/oyt2020/gocker/pkg/shim"
+	"github.com/oyt2020/gocker/pkg/store"
 	"github.com/oyt2020/gocker/pkg/util"
 )
 
@@ -48,9 +49,7 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	if readyErr := ready(err); readyErr != nil && err == nil {
 		// 결과를 받기 전에 gocker가 죽었다. 컨테이너 ID를 받은 사람이 없어 시작될 일도 없으므로 runc 컨테이너를 지운다.
 		// 레코드와 번들은 "만들다 만 컨테이너"로 남아 rm으로 정리할 수 있다.
-		err = errors.Join(fmt.Errorf("report to gocker: %w", readyErr), r.withOwn(meta, func(*ContainerMetadata) error {
-			return r.deleteRunc(context.Background(), id, true)
-		}))
+		err = errors.Join(fmt.Errorf("report to gocker: %w", readyErr), r.deleteOrphan(meta))
 	}
 	if err != nil {
 		return err
@@ -69,6 +68,27 @@ func (r *runcRuntime) Shim(ctx context.Context, id string, ready func(error) err
 	// 할 일을 모두 마친 뒤에 알린다. 그래서 attach가 끝났을 때는 종료 코드가 기록되어 있고, --rm이면 컨테이너가 지워져 있다.
 	users.Finish(exit.code)
 	return err
+}
+
+// deleteOrphan : 결과를 받을 gocker가 죽어서 쓸 사람이 없는 runc 컨테이너를 지운다.
+//
+// 그 사이에 own이 지워지고 같은 ID로 다른 컨테이너가 만들어졌으면 그대로 둔다. 레코드가 없으면 지운다. runc 컨테이너가 생기기 전에
+// rm이 끝난 경우인데, 여기서 지우지 않으면 ps에도 보이지 않는 컨테이너가 남는다.
+func (r *runcRuntime) deleteOrphan(own *ContainerMetadata) error {
+	unlock, err := r.store.Lock(own.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	current, err := r.store.Get(own.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if err == nil && sameContainer(own, current) != nil {
+		return nil
+	}
+	return r.deleteRunc(context.Background(), own.ID, true)
 }
 
 // shimCreate : 컨테이너의 부모가 되어 `runc create`를 실행하고, 출력을 container.log에 기록하면서 users의 접속을 받기 시작한다
