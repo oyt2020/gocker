@@ -25,7 +25,7 @@ flowchart TD
     rt --> bundle["pkg/bundle<br/>번들 디렉터리, 경로"]
     rt --> oci["pkg/oci<br/>config.json 생성"]
     rt --> runc["pkg/runc<br/>runc CLI 래퍼, 콘솔 소켓"]
-    rt --> reaper["pkg/reaper<br/>subreaper + wait4"]
+    rt --> reaper["pkg/reaper<br/>subreaper + pidfd"]
     rt --> shim["pkg/shim<br/>shim 프로세스 띄우기, 생존 확인"]
     rt --> logs["pkg/logs<br/>컨테이너 로그의 형식"]
     rt --> attach["pkg/attach<br/>shim과 gocker attach 사이의 소켓"]
@@ -51,7 +51,7 @@ flowchart TD
 | `pkg/bundle` | 번들 디렉터리 생성과 삭제, 모든 파일 경로 계산(`Layout`), rootfs 소스(`RootFSSource`) 호출 | config.json 내용, rootfs의 출처 |
 | `pkg/oci` | OCI 런타임 명세(`config.json`) 생성과 저장 | 번들 경로 |
 | `pkg/runc` | `runc create/start/kill/state/delete` 실행, 실패 원인 분류, PTY master 수신(콘솔 소켓) | 상태 저장 |
-| `pkg/reaper` | child subreaper 지정, 입양한 프로세스에 신호 보내기, 특정 PID의 종료 상태 수거 | 컨테이너 식별 |
+| `pkg/reaper` | child subreaper 지정, 입양한 프로세스를 잡아 신호 보내기와 종료 상태 수거 | 컨테이너 식별 |
 | `pkg/shim` | gocker를 shim 프로세스로 다시 실행하고 결과를 받는다. shim 프로세스의 신호 처리를 정한다. shim이 살아 있는지 파일 잠금으로 확인한다 | shim이 컨테이너에 대해 하는 일 (`pkg/runtime`의 `Shim`) |
 | `pkg/logs` | 컨테이너 로그 파일의 형식. 출력에 시각과 출처를 붙여 쓰고, 읽어서 원래 출력으로 되돌린다 | 파일의 위치, 언제까지 읽을지 |
 | `pkg/attach` | shim과 `gocker attach`가 주고받는 메시지. 붙어 있는 모두에게 출력을 보내고(shim 쪽), 출력을 받고 입력을 보낸다(`attach` 쪽). 출력을 받지 않는 사람을 끊는다 | 소켓의 위치, 붙을 수 있는 컨테이너인지 판단 |
@@ -153,7 +153,7 @@ sequenceDiagram
     Note over X: runc create가 끝나면 init 프로세스는<br/>고아가 되어 gocker에 입양된다
     R->>X: runc start
     R->>S: 레코드 저장 (RUNNING, pid), Unlock(id)
-    R->>P: Wait(pid)
+    R->>P: Child(pid), Wait()
     P-->>R: 종료 코드 3
     R->>S: 레코드 저장 (STOPPED, exitCode 3)
     Note over R: --rm이면 컨테이너를 삭제한다.<br/>그다음 shim.lock을 푼다
@@ -194,7 +194,7 @@ sequenceDiagram
     G->>S: 레코드 저장 (RUNNING, pid), Unlock(id)
     Note over G: ID를 출력하고 끝난다
     H->>H: 출력을 container.log에 기록
-    H->>H: Wait(pid) → 종료 코드 7
+    H->>H: Child(pid), Wait() → 종료 코드 7
     H->>S: 레코드 저장 (STOPPED, exitCode 7)
     Note over H: --rm이면 컨테이너를 삭제한다.<br/>끝나면서 shim.lock이 풀린다
 ```

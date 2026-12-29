@@ -86,6 +86,7 @@ Phase 2에서 선택지가 갈렸던 지점과, 무엇을 골랐고 무엇을 �
 - **배경**: `runc create`는 컨테이너 프로세스를 만들고 바로 끝난다. 컨테이너 프로세스는 호스트의 PID 1에 입양되고 종료 코드는 버려진다. 처음에는 `run`이 항상 0을 반환했다.
 - **선택지**: (a) shim을 둔다. (b) `runc run`을 포그라운드로 실행해 runc가 대신 기다리게 한다. (c) gocker가 child subreaper가 되어 직접 `wait4`한다.
 - **결정**: (c). `prctl(PR_SET_CHILD_SUBREAPER)`를 `runc create` 전에 호출한다. `create`와 `start`를 나눠 쓰는 기존 흐름을 그대로 유지할 수 있고, 추가 프로세스가 필요 없다.
+- **세부**: 종료 상태를 수거하면 커널이 그 PID를 다른 프로세스에 줄 수 있다. 처음에는 PID 번호로 신호를 보내서, 취소와 종료가 겹치면 엉뚱한 프로세스가 신호를 받을 수 있었다([#11](https://github.com/oyt2020/gocker/issues/11)). 지금은 수거하기 전에 Go의 `os.Process`로 프로세스를 잡아 두고, 신호와 수거를 모두 그것으로 한다. `os.Process`는 커널 5.4부터 `pidfd`를 쓰고, 쓸 수 없으면 수거한 뒤에 신호를 보내지 않도록 순서를 맞춘다.
 - **감수한 것**: 기다리는 프로세스가 살아 있는 동안에만 동작한다. 그래서 gocker보다 오래 사는 컨테이너는 shim이 같은 방법으로 맡는다 (5번).
 - **코드**: [pkg/reaper](../pkg/reaper/reaper_linux.go), [run.go](../pkg/runtime/run.go)의 `waitForExit`. 커밋 `adc6701`.
 
