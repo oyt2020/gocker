@@ -252,7 +252,7 @@ ctx를 가장 먼저 확인한다. 취소로 runc가 죽으면 stderr의 내용�
 
 | 에러 | 조건 |
 |---|---|
-| `store.ErrNotFound` | 그 ID, 이름, 접두어에 해당하는 컨테이너가 없다 |
+| `store.ErrNotFound` | 그 ID, 이름, 접두어에 해당하는 컨테이너가 없다. `attach`가 찾은 컨테이너가 사라지고 같은 ID로 다른 컨테이너가 만들어진 경우도 포함한다 |
 | `runtime.ErrNameInUse` | 같은 이름의 컨테이너가 이미 있다 |
 | `runtime.ErrNoLog` | 출력을 저장하지 않은 컨테이너다 (포그라운드 `run`) |
 | `runtime.ErrNotRunning` | 실행 중이 아닌 컨테이너에 붙으려 했다 |
