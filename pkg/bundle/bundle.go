@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,14 +68,43 @@ func (m *bundleManager) bundleFor(id string) (*Bundle, error) {
 	}, nil
 }
 
+// openContainersRoot : containers/를 연다. createIfMissing이면 없을 때 만들고, 소유자만 들어갈 수 있게 한다.
+//
+// rootfs의 파일은 컨테이너 안의 권한을 그대로 가진다. 이 폴더가 열려 있으면 호스트의 다른 사용자가 컨테이너의 파일과 로그를 읽고,
+// 컨테이너가 만든 setuid 파일을 실행해 root 권한을 얻을 수 있다.
 func (m *bundleManager) openContainersRoot(createIfMissing bool) (*os.Root, error) {
 	cDir := m.layout.ContainersDir()
-	if createIfMissing {
-		if err := os.MkdirAll(cDir, 0755); err != nil {
-			return nil, fmt.Errorf("create containers dir: %w", err)
-		}
+	if !createIfMissing {
+		return os.OpenRoot(cDir)
 	}
-	return os.OpenRoot(cDir)
+
+	if err := os.MkdirAll(filepath.Dir(cDir), 0755); err != nil { // state/, images/와 함께 쓰는 폴더
+		return nil, fmt.Errorf("create containers dir: %w", err)
+	}
+	if err := os.Mkdir(cDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("create containers dir: %w", err)
+	}
+	root, err := os.OpenRoot(cDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := makePrivate(root); err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("make containers dir private: %w", err)
+	}
+	return root, nil
+}
+
+// makePrivate : 이전 버전이 0755로 만든 폴더에서 다른 사용자의 권한을 없앤다
+func makePrivate(root *os.Root) error {
+	info, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0077 == 0 {
+		return nil
+	}
+	return root.Chmod(".", info.Mode().Perm()&^0077)
 }
 
 // Create : bundle 디렉터리를 만들고 RootFS를 푼다. 실패하거나 ctx가 취소되거나 패닉이 나면 만든 디렉터리를 지운다.

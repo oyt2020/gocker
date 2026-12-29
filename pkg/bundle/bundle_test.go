@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -158,5 +159,34 @@ func TestBundleManager_CreateRemovesBundleOnUnpackPanic(t *testing.T) {
 	}
 	if _, err := bm.Create(context.Background(), id, nil); err != nil {
 		t.Errorf("create after the panic: %v", err)
+	}
+}
+
+// containers/에는 컨테이너의 파일이 원래 권한 그대로 있다. 다른 사용자가 읽거나, 그 안의 setuid 파일을 실행할 수 없어야 한다.
+// 이전 버전이 0755로 만든 폴더도 다음에 번들을 만들 때 바뀐다. 상위 폴더는 state/, images/와 함께 쓰므로 그대로 둔다.
+func TestBundleManager_ContainersDirIsPrivate(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0))
+	for _, name := range []string{"new", "existing"} {
+		t.Run(name, func(t *testing.T) {
+			layout := NewLayout(filepath.Join(t.TempDir(), "gocker"))
+			dirs := map[string]os.FileMode{filepath.Dir(layout.ContainersDir()): 0755, layout.ContainersDir(): 0700}
+			if name == "existing" {
+				if err := os.MkdirAll(layout.ContainersDir(), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := NewBundleManager(layout).Create(context.Background(), "c8a19d3f10be", nil); err != nil {
+				t.Fatal(err)
+			}
+			for dir, want := range dirs {
+				info, err := os.Stat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode := info.Mode().Perm(); mode != want {
+					t.Errorf("%s mode=%#o, want %#o", dir, mode, want)
+				}
+			}
+		})
 	}
 }
