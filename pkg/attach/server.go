@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -23,8 +25,12 @@ const (
 
 // Server : 컨테이너의 출력을 붙어 있는 모두에게 보내고, 그들의 입력을 컨테이너에 전달한다. shim이 하나씩 갖는다.
 type Server struct {
-	listener net.Listener
+	listener *net.UnixListener
+	dir      *os.Root // 소켓 파일이 있는 폴더 (Close 참고)
+	name     string   // 소켓 파일의 이름
 	stall    time.Duration
+
+	closeOnce sync.Once
 
 	mu      sync.Mutex
 	conns   map[net.Conn]struct{} // 붙어 있는 사람들
@@ -41,11 +47,21 @@ func Listen(path string) (*Server, error) {
 		ctlErr := socket.Control(func(fd uintptr) { err = syscall.Fchmod(int(fd), 0600) })
 		return errors.Join(ctlErr, err)
 	}}
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return nil, fmt.Errorf("open attach socket dir: %w", err)
+	}
 	listener, err := config.Listen(context.Background(), "unix", path)
 	if err != nil {
+		_ = dir.Close()
 		return nil, fmt.Errorf("listen on attach socket: %w", err)
 	}
-	return &Server{listener: listener, stall: stallTimeout, conns: make(map[net.Conn]struct{})}, nil
+	s := &Server{
+		listener: listener.(*net.UnixListener), dir: dir, name: filepath.Base(path),
+		stall: stallTimeout, conns: make(map[net.Conn]struct{}),
+	}
+	s.listener.SetUnlinkOnClose(false) // 경로로 지우지 않고 Close가 직접 지운다
+	return s, nil
 }
 
 // Serve : 접속을 받기 시작한다. terminal이 nil이면(가상 터미널이 없는 컨테이너) 받은 입력은 버린다.
@@ -172,8 +188,15 @@ func (s *Server) Finish(exitCode int) {
 }
 
 // Close : 소켓을 지우고 모두 끊는다. 이미 보낸 것은 받는 쪽이 읽을 때까지 커널에 남아 있다. 여러 번 불러도 된다.
+//
+// 소켓 파일은 경로가 아니라 Listen이 열어 둔 폴더에서 지운다. 컨테이너가 이미 지워지고 같은 ID로 다른 컨테이너가 만들어졌으면
+// 경로는 그 컨테이너의 소켓을 가리킨다. 폴더는 컨테이너마다 새로 만들므로, 열어 둔 폴더에는 자기 소켓만 있다.
 func (s *Server) Close() {
-	_ = s.listener.Close()
+	s.closeOnce.Do(func() {
+		_ = s.dir.Remove(s.name) // 폴더와 함께 이미 지워졌으면 실패한다
+		_ = s.dir.Close()
+		_ = s.listener.Close()
+	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true

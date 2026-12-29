@@ -358,3 +358,43 @@ func TestMessageReader(t *testing.T) {
 		t.Fatal("a message of 4GB must be rejected")
 	}
 }
+
+// 닫으면 자기 소켓 파일만 지운다. 폴더가 지워지고 같은 경로에 다른 서버의 소켓이 생겼으면 그것은 그대로 둔다.
+func TestClose_RemovesOnlyOwnSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "gk") // 소켓의 경로는 107바이트까지라 t.TempDir은 너무 길 수 있다
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	bundle := filepath.Join(dir, "bundle")
+	path := filepath.Join(bundle, "attach.sock")
+	listen := func() *Server {
+		t.Helper()
+		if err := os.Mkdir(bundle, 0755); err != nil {
+			t.Fatal(err)
+		}
+		server, err := Listen(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return server
+	}
+
+	old := listen()
+	if err := os.RemoveAll(bundle); err != nil {
+		t.Fatal(err)
+	}
+	current := listen()
+	old.Close()
+	old.Close() // 여러 번 불러도 된다
+	client, err := Dial(path)
+	if err != nil {
+		t.Fatalf("the new socket is gone: %v", err)
+	}
+	_ = client.Close()
+
+	current.Close()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the server left its socket: %v", err)
+	}
+}

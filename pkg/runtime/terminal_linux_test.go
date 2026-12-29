@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/oyt2020/gocker/pkg/logs"
+	"github.com/oyt2020/gocker/pkg/runc"
 	"github.com/oyt2020/gocker/pkg/store"
 	"github.com/oyt2020/gocker/pkg/util/ptytest"
 )
@@ -463,6 +465,136 @@ func TestAttach_ReusedID(t *testing.T) {
 			})
 		}
 	}
+}
+
+// otherGocker : 같은 저장소와 runc를 쓰는 다른 gocker 프로세스. 만든 컨테이너는 별도의 shim이 맡고, 끝나지 않고 계속 실행된다.
+func (e *testEnv) otherGocker(t *testing.T) ContainerRuntime {
+	t.Helper()
+	rp := &fakeReaper{runc: e.runc}
+	rp.keepRunning()
+	shims := &fakeLauncher{
+		rt:    NewContainerRuntime(e.bundle, nil, e.runc, e.store, rp, nil).(*runcRuntime),
+		ctx:   context.Background(),
+		alive: make(chan error, 1),
+	}
+	t.Cleanup(func() { // 임시 디렉터리가 지워지기 전에 shim이 마지막 기록을 마치게 한다
+		e.runc.closeOutput()
+		rp.release(0)
+		shims.wg.Wait()
+	})
+	return NewContainerRuntime(e.bundle, nil, e.runc, e.store, rp, shims)
+}
+
+// replace : 컨테이너 id를 강제로 지우고, 그것을 맡은 프로세스가 할 일을 마치기 전에 같은 ID로 다른 컨테이너를 실행한다.
+// 반환한 함수는 지우는 명령이 끝나기를 기다린 뒤, 새 컨테이너가 그대로 실행 중인지 확인한다.
+func (e *testEnv) replace(t *testing.T, id string) (assertUntouched func()) {
+	t.Helper()
+	ctx := context.Background()
+	deleted := make(chan error, 1)
+	go func() { deleted <- e.rt.Delete(ctx, id, true) }() // 레코드까지 지우고, 맡은 프로세스를 기다린다
+	waitFor(t, "the first container to be removed", func() bool { _, err := e.store.Get(id); return err != nil })
+	if _, err := e.otherGocker(t).Run(ctx, RunOptions{Detach: true, CreateOptions: CreateOptions{ID: id, Name: "new"}}); err != nil {
+		t.Fatalf("run the new container: %v", err)
+	}
+
+	return func() {
+		t.Helper()
+		if err := <-deleted; err != nil {
+			t.Errorf("delete the first container: %v", err)
+		}
+		meta, err := e.store.Get(id)
+		if err != nil {
+			t.Fatalf("the new container was removed: %v", err)
+		}
+		if meta.Name != "new" || meta.State != StateRunning || meta.ExitCode != nil {
+			t.Errorf("the new container = %s with exit code %v, want RUNNING", meta.State, meta.ExitCode)
+		}
+		if state, err := e.runc.State(ctx, id); err != nil || state.Status != runc.StatusRunning || !e.bundle.Exists(id) {
+			t.Errorf("the new container is gone: runc=%+v, %v", state, err)
+		}
+		if _, err := os.Stat(e.layout.AttachSocketPath(id)); err != nil {
+			t.Errorf("attach socket of the new container: %v", err)
+		}
+	}
+}
+
+// 컨테이너가 지워진 뒤 같은 ID로 다른 컨테이너가 만들어져도, 늦게 끝난 shim이나 포그라운드 run은 그것을 자기 컨테이너로 착각하지 않는다
+func TestLateEndKeepsReusedID(t *testing.T) {
+	for _, autoRemove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shim/rm=%t", autoRemove), func(t *testing.T) {
+			e := liveShimEnv(t, nil)
+			id := e.runDetached(t, CreateOptions{AutoRemove: autoRemove})
+			assertUntouched := e.replace(t, id)
+			e.shimReaper.release(137) // 이제 첫 컨테이너의 종료를 알아챈다
+			if err := e.waitShim(t); err != nil {
+				t.Errorf("shim: %v", err)
+			}
+			assertUntouched()
+		})
+		t.Run(fmt.Sprintf("foreground/rm=%t", autoRemove), func(t *testing.T) {
+			e := foregroundEnv(t, 0)
+			id, wait := e.runForeground(t, RunOptions{CreateOptions: CreateOptions{AutoRemove: autoRemove}})
+			assertUntouched := e.replace(t, id)
+			e.reaper.release(137)
+			if res, err := wait(); err != nil || res.ExitCode != 137 {
+				t.Errorf("run = %+v, %v; want exit code 137", res, err)
+			}
+			assertUntouched()
+		})
+	}
+}
+
+// prepare : gocker가 shim을 띄우기 직전까지 만들어 둔 컨테이너 (레코드와 번들)
+func (e *testEnv) prepare(t *testing.T, id string) {
+	t.Helper()
+	if err := e.store.Put(newMetadata(id, CreateOptions{}, e.layout.BundleDir(id))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.bundle.Create(context.Background(), id, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 결과를 받을 gocker가 죽었으면 shim이 runc 컨테이너를 지운다. 이때도 그 사이에 같은 ID로 만든 다른 컨테이너는 지우지 않는다.
+func TestShim_OrphanedShimKeepsReusedID(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const id = "aabbcc001122"
+	e.prepare(t, id)
+
+	var assertUntouched func()
+	died := errors.New("broken pipe")
+	err := e.shims.rt.Shim(context.Background(), id, func(result error) error {
+		if result != nil {
+			t.Fatalf("create: %v", result)
+		}
+		assertUntouched = e.replace(t, id)
+		return died
+	})
+	if !errors.Is(err, died) {
+		t.Errorf("shim error = %v, want the reason", err)
+	}
+	assertUntouched()
+}
+
+// 레코드가 이미 지워졌으면(runc 컨테이너가 생기기 전에 rm이 끝남) 남은 runc 컨테이너를 찾을 방법이 없으므로 shim이 지운다
+func TestShim_OrphanedShimRemovesUnrecordedContainer(t *testing.T) {
+	e := liveShimEnv(t, nil)
+	const id = "aabbcc001122"
+	e.prepare(t, id)
+	died := errors.New("broken pipe")
+	err := e.shims.rt.Shim(context.Background(), id, func(error) error {
+		if err := errors.Join(e.bundle.Delete(id), e.store.Delete(id)); err != nil {
+			t.Fatal(err)
+		}
+		return died
+	})
+	if !errors.Is(err, died) {
+		t.Errorf("shim error = %v, want the reason", err)
+	}
+	if len(e.runc.deleted) != 1 || e.runc.deleted[0] != id {
+		t.Errorf("deleted = %v, want the unrecorded runc container", e.runc.deleted)
+	}
+	e.assertNoTrace(t, id)
 }
 
 // 붙을 소켓을 만들 수 없으면 컨테이너를 만들지 않는다
