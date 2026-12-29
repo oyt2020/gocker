@@ -67,11 +67,11 @@ func (m *mockRuntime) Run(ctx context.Context, opts runtime.RunOptions) (runtime
 	return runtime.RunResult{ID: "c0ffee000001"}, m.connect(ctx, opts.TerminalSizes)
 }
 
-func (m *mockRuntime) Attach(ctx context.Context, ref string, opts runtime.AttachOptions) (runtime.AttachResult, error) {
+func (m *mockRuntime) Attach(ctx context.Context, id string, opts runtime.AttachOptions) (runtime.AttachResult, error) {
 	if m.attachOpts == nil {
 		m.attachOpts = make(map[string]runtime.AttachOptions)
 	}
-	m.attachOpts[ref] = opts
+	m.attachOpts[id] = opts
 	return runtime.AttachResult{}, m.connect(ctx, opts.TerminalSizes)
 }
 

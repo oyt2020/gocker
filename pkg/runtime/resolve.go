@@ -14,8 +14,8 @@ import (
 const minIDPrefixLen = 4
 
 // 아래 공개 메서드들은 컨테이너 참조(ref: 전체 ID / ID 접두어 / 이름)를 받는다.
-// 참조를 전체 ID로 해석한 뒤, 정확한 ID만 다루는 내부 구현(start / stop / remove / get / logs / attach)에 위임한다.
-// 호출자(CLI)는 사용자가 입력한 문자열을 그대로 넘기면 된다.
+// 참조를 전체 ID로 해석한 뒤, 정확한 ID만 다루는 내부 구현(start / stop / remove / get / logs)에 위임한다.
+// 호출자(CLI)는 사용자가 입력한 문자열을 그대로 넘기면 된다. Attach(attach.go)와 Shim(shim.go)은 정확한 ID만 받는다.
 
 // Start : ref가 가리키는 컨테이너를 시작한다
 func (r *runcRuntime) Start(ctx context.Context, ref string) error {
@@ -60,15 +60,6 @@ func (r *runcRuntime) Logs(ctx context.Context, ref string, opts LogOptions) err
 		return err
 	}
 	return r.logs(ctx, id, opts)
-}
-
-// Attach : ref가 가리키는 실행 중인 컨테이너에 붙는다
-func (r *runcRuntime) Attach(ctx context.Context, ref string, opts AttachOptions) (AttachResult, error) {
-	id, err := r.resolveID(ref)
-	if err != nil {
-		return AttachResult{}, err
-	}
-	return r.attach(ctx, id, opts)
 }
 
 // resolveID : 컨테이너 참조를 전체 ID로 변환한다.

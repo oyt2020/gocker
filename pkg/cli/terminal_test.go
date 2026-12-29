@@ -278,6 +278,42 @@ func TestBrokenPipeCancels(t *testing.T) {
 	}
 }
 
+// reusedNameRuntime : 처음 조회한 직후에 컨테이너 A가 사라지고, 같은 이름과 ID 접두어로 B를 찾게 되는 런타임
+type reusedNameRuntime struct {
+	*mockRuntime
+	target string // 이름과 접두어가 지금 가리키는 컨테이너
+}
+
+const reusedBox = "aaaabbbbbbbb" // B. A와 앞의 네 자리가 같다
+
+func (r *reusedNameRuntime) Get(ctx context.Context, ref string) (*runtime.ContainerMetadata, error) {
+	a, err := r.mockRuntime.Get(ctx, r.target)
+	r.target = reusedBox
+	r.containers = []*runtime.ContainerMetadata{{ID: reusedBox, Name: "box", Terminal: true, State: runtime.StateRunning}}
+	return a, err
+}
+
+func (r *reusedNameRuntime) Attach(ctx context.Context, id string, opts runtime.AttachOptions) (runtime.AttachResult, error) {
+	if id != ttyBox { // ID가 아니면 이름이나 접두어로 다시 찾게 된다
+		id = r.target
+	}
+	return r.mockRuntime.Attach(ctx, id, opts)
+}
+
+// 터미널 설정을 확인한 컨테이너에만 붙는다. 그 사이에 이름이나 접두어가 다른 컨테이너를 가리키게 되어도 그쪽에 입력을 보내지 않는다.
+func TestAttach_NameReused(t *testing.T) {
+	for _, ref := range []string{"box", ttyBox[:4]} {
+		rt := &reusedNameRuntime{mockRuntime: attachable(), target: ttyBox}
+		err := NewDispatcher(rt, localImages(), nil).Execute(context.Background(), []string{"attach", ref})
+		if opts, ok := rt.attachOpts[reusedBox]; ok {
+			t.Errorf("attach %s: attached to B: stdin=%t err=%v", ref, opts.Stdin != nil, err)
+		}
+		if _, ok := rt.attachOpts[ttyBox]; !ok {
+			t.Errorf("attach %s: did not try to attach to A, err=%v", ref, err)
+		}
+	}
+}
+
 func TestDispatcher_Attach(t *testing.T) {
 	ctx := context.Background()
 	rt := attachable()

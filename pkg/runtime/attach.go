@@ -36,11 +36,14 @@ type AttachResult struct {
 	ExitCode int  // Detached가 아니면 컨테이너의 종료 코드
 }
 
-// attach : 실행 중인 백그라운드 컨테이너에 붙어, 컨테이너가 끝날 때까지 새로 나오는 출력을 보여 주고 입력을 전달한다.
+// Attach : 실행 중인 백그라운드 컨테이너에 붙어, 컨테이너가 끝날 때까지 새로 나오는 출력을 보여 주고 입력을 전달한다.
+//
+// 이름이나 ID 접두어를 받지 않는다. 호출자는 먼저 Get으로 컨테이너를 찾아 가상 터미널이 있는지 확인하고
+// 사용자의 터미널을 준비한다. 여기서 이름으로 다시 찾으면 그 사이에 같은 이름으로 만든 다른 컨테이너에 입력을 보낼 수 있다.
 //
 // ctx가 취소되면 컨테이너를 그대로 두고 빠져나온다. 포그라운드 run과 달리 컨테이너를 맡은 것은 shim이기 때문이다.
 // 출력을 받던 쪽이 먼저 끝난 경우(`| head`)도 같다.
-func (r *runcRuntime) attach(ctx context.Context, id string, opts AttachOptions) (AttachResult, error) {
+func (r *runcRuntime) Attach(ctx context.Context, id string, opts AttachOptions) (AttachResult, error) {
 	meta, err := r.get(ctx, id)
 	if err != nil {
 		return AttachResult{}, err
