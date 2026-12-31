@@ -1,6 +1,6 @@
 # Gocker Phase 2 운영 정책
 
-- 기준: 버전 0.4.0 (`phase2_daemon` 브랜치, 2026-12-23)
+- 기준: 버전 0.4.1 (`main` 브랜치, 2026-12-31)
 - 관련 문서: [아키텍처](architecture.md), [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md)
 
 코드가 지키는 규칙을 주제별로 모았다. 왜 그렇게 정했는지는 [설계 결정 기록](decisions.md)에 있다.

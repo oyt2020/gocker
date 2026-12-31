@@ -1,6 +1,6 @@
 # Gocker Phase 2 상태 모델과 라이프사이클
 
-- 기준: 버전 0.4.0 (`phase2_daemon` 브랜치, 2026-12-23)
+- 기준: 버전 0.4.1 (`main` 브랜치, 2026-12-31)
 - 관련 문서: [아키텍처](architecture.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md)
 
 ## 1. 상태

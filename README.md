@@ -31,7 +31,7 @@ Go로 만든 교육용 컨테이너 런타임이다. 공개 레지스트리의 �
 | [상태 모델과 라이프사이클](docs/lifecycle.md) | 상태 전이, 저장된 상태와 관측한 상태, 종료 코드 |
 | [설계 결정 기록](docs/decisions.md) | 선택지가 갈린 지점과 고른 이유 |
 | [운영 정책](docs/policies.md) | 시그널, 실패 처리, 동시성, 에러 분류 규칙 |
-| [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md) | 최신 결과. 모든 명령어와 플래그(317개), 실제 공개 이미지(13개), 장애 상황과 비용 |
+| [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md) | 가장 최근 보고서. 모든 명령어와 플래그(317개), 실제 공개 이미지(13개), 장애 상황과 비용 |
 | [이미지 지원 테스트 보고서](docs/phase2-image-test-report.md) | shim을 만들기 전의 결과 (209개) |
 | [Phase 2 테스트 보고서](docs/phase2-test-report.md) | 이미지 지원 이전의 결과와 실패 원인 분석 (192개) |
 
@@ -824,7 +824,7 @@ E2E 테스트는 root 권한과 runc, `script(1)`, 네트워크, `assets/alpine-
 sudo bash scripts/e2e.sh
 ```
 
-모든 명령어와 플래그를 확인하는 전체 테스트는 containerd와 `jq`도 필요하다. **테스트 도중 containerd를 잠시 멈추고, 받아 둔 `alpine`과 `busybox` 이미지를 지우므로** 테스트 전용 호스트에서 실행하는 것이 좋다. 6분쯤 걸린다. 결과는 [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md)에 있다.
+모든 명령어와 플래그를 확인하는 전체 테스트(322개)는 containerd와 `jq`도 필요하다. **테스트 도중 containerd를 잠시 멈추고, 받아 둔 `alpine`과 `busybox` 이미지를 지우므로** 테스트 전용 호스트에서 실행하는 것이 좋다. 6분쯤 걸린다. [0.4.0 테스트 보고서](docs/phase2-shim-test-report.md)에 317개의 결과가 있다. 그 뒤에 포그라운드 컨테이너의 `stop`과 `rm -f`를 확인하는 5개를 더했다.
 
 ```bash
 sudo bash scripts/fulltest.sh
