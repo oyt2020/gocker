@@ -1,6 +1,6 @@
 # Gocker Phase 2 아키텍처
 
-- 기준: 버전 0.4.0 (`phase2_daemon` 브랜치, 2026-12-23)
+- 기준: 버전 0.4.1 (`main` 브랜치, 2026-12-31)
 - 범위: 이미지를 직접 받아 OCI 번들을 만들고, runc CLI로 컨테이너를 제어하고, 백그라운드 컨테이너를 shim에 맡기는 Phase 2 구조
 - 관련 문서: [상태 모델과 라이프사이클](lifecycle.md), [설계 결정 기록](decisions.md), [운영 정책](policies.md), [테스트 보고서](phase2-shim-test-report.md)
 
@@ -32,6 +32,7 @@ flowchart TD
     rt --> util["pkg/util<br/>ID 생성과 검증, tar 해제"]
     bundle --> util
     store --> util
+    shim --> util
     img --> util
     reg --> regsrv(["공개 레지스트리"])
     runc --> runcbin(["runc 바이너리"])
@@ -57,7 +58,7 @@ flowchart TD
 | `pkg/attach` | shim과 `gocker attach`가 주고받는 메시지. 붙어 있는 모두에게 출력을 보내고(shim 쪽), 출력을 받고 입력을 보낸다(`attach` 쪽). 출력을 받지 않는 사람을 끊는다 | 소켓의 위치, 붙을 수 있는 컨테이너인지 판단 |
 | `pkg/image` | 이미지 이름 정규화, `pull`의 순서와 플랫폼 선택, 이미지 저장소(OCI Image Layout), 삭제와 정리. 이미지 설정과 사용자 입력을 합쳐 실행할 프로세스를 정한다. 이미지나 로컬 아카이브를 rootfs로 푼다 | HTTP 통신, tar 해제 |
 | `pkg/registry` | OCI Distribution API 호출, 익명 토큰 발급, 리다이렉트, 실패 원인 분류 | blob 저장과 크기 검증 |
-| `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기 | |
+| `pkg/util` | 컨테이너 ID 생성과 형식 검증, rootfs 아카이브와 이미지 레이어 해제, 원자적 파일 쓰기, 소유자만 읽을 수 있는 파일 열기와 소유자 확인 | |
 | `pkg/containerd` | Phase 1에서 만든 containerd 클라이언트 | runc 기반 컨테이너 |
 
 ### `pkg/runtime` 내부 파일
@@ -210,8 +211,9 @@ sequenceDiagram
     participant H as gocker shim
     participant C as 컨테이너의 PTY
 
-    A->>H: attach.sock에 접속
     A->>U: raw 모드로 전환
+    A->>H: attach.sock에 접속
+    A->>A: 처음에 찾은 컨테이너가 맞는지 레코드를 다시 확인
     A->>H: 터미널 크기
     H->>C: 크기를 한 줄 다르게 바꿨다가 맞춘다
     Note over C: 프로그램이 화면을 다시 그린다
@@ -250,12 +252,12 @@ TTY가 없는 포그라운드에서는 복사 고루틴을 두지 않고 파일 
 
 ## 8. 테스트 구조
 
-| 종류 | 위치 | 실행 환경 | 규모 (0.4.0) |
+| 종류 | 위치 | 실행 환경 | 규모 (0.4.1) |
 |---|---|---|---|
-| 단위 테스트 | 각 패키지의 `*_test.go` | root 불필요. `runtime`은 가짜 runc와 가짜 reaper로, `image`와 `registry`는 가짜 레지스트리로 검증. 터미널은 실제 PTY를, `attach`는 실제 유닉스 소켓을 쓴다 | 하위 테스트 포함 321개 통과 |
-| E2E | [scripts/e2e.sh](../scripts/e2e.sh) | root, 실제 runc, 네트워크 | 119개 케이스 |
-| 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. containerd를 잠시 멈춘다 | 317개 테스트 ([결과](phase2-shim-test-report.md)) |
-| 실제 공개 이미지 | [scripts/imagetest.sh](../scripts/imagetest.sh) | root, 실제 runc와 레지스트리 | 13개 ([결과](phase2-shim-test-report.md)) |
+| 단위 테스트 | 각 패키지의 `*_test.go` | root 불필요. `runtime`은 가짜 runc와 가짜 reaper로, `image`와 `registry`는 가짜 레지스트리로 검증. 터미널은 실제 PTY를, `attach`는 실제 유닉스 소켓을 쓴다 | 하위 테스트 포함 381개 통과. root가 필요한 4개는 따로 실행한다 |
+| E2E | [scripts/e2e.sh](../scripts/e2e.sh) | root, 실제 runc, 네트워크 | 124개 케이스 |
+| 전체 명령과 플래그 | [scripts/fulltest.sh](../scripts/fulltest.sh) | root, 실제 runc와 containerd. containerd를 잠시 멈춘다 | 322개 테스트 ([0.4.0 결과](phase2-shim-test-report.md)) |
+| 실제 공개 이미지 | [scripts/imagetest.sh](../scripts/imagetest.sh) | root, 실제 runc와 레지스트리 | 13개 ([0.4.0 결과](phase2-shim-test-report.md)) |
 | 테스트 분리 | [scripts/isolatetest.sh](../scripts/isolatetest.sh) | root, 실제 runc. 위 세 스크립트가 호스트에 있던 컨테이너를 건드리지 않는지 확인한다 | 7개 확인 |
 | 테스트 정리 | [scripts/cleanuptest.sh](../scripts/cleanuptest.sh) | root, 모의 명령. 분리에 실패하거나 containerd에서 이름이 겹쳐도 원래 있던 것을 지우지 않는지 확인한다 | 21개 확인 |
 | CI | `.github/workflows/e2e.yml` | GitHub Actions, runc 버전 고정 | 테스트 분리와 정리 확인, E2E 실행 |
